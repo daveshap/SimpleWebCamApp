@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """
-Simple 4K Studio Recorder v4 (Zero-Lag Win32 GDI Viewfinder + DirectShow + GPU)
--------------------------------------------------------------------------------
-Fixes & upgrades in v4:
-  1. Native Win32 GDI Zero-Copy Triple-Buffered Viewfinder (30 / 60 FPS):
-     Replaces Tkinter's slow `tk.PhotoImage(PPM)` + 45ms main-thread timer loop
-     with pre-allocated ctypes BGR0 buffers, direct C `readinto` (~1.6ms pipe
-     transfer), and native Win32 `StretchDIBits` blitting (<0.5ms per frame)
-     straight onto the preview HWND with zero Python memory allocations.
-  2. Eliminates 15fps Cap & Filter/Muxer Frame-Holding:
-     Removes `fps=15` (which capped preview at 15fps and buffered frames) and
-     sets `-fps_mode:v passthrough -flush_packets 1` on the preview pipe so
-     every camera frame (24 / 30 / 60 fps) renders immediately on arrival.
-  3. Eliminates ~530ms MJPEG Multi-Thread Decoder Queue Lag:
-     FFmpeg defaults `-threads 0` to 16 frame-threads on multi-core PCs, which
-     buffers 16 frames (~0.53s at 30fps) inside the MJPEG decoder before Frame 0
-     is emitted. Setting `-threads 2` (MJPEG) / `-threads 1` (NV12/YUY2) on the
-     DirectShow input keeps full 4K30 decode headroom while cutting decoder lag
-     down to 0-1 frame (0-33ms), plus `-fflags nobuffer` for instant preview.
-  4. Resizable 16:9 Viewfinder + Live Sensor FPS & Viewfinder FPS Readout.
+Simple 4K Studio Recorder v4 (Zero-Lag Win32 GDI Viewfinder + Lossless Mono WASAPI + GPU)
+-----------------------------------------------------------------------------------------
+Fixes & upgrades:
+  1. Studio Lossless Single-Channel Mono Audio (Native Win32 WASAPI RAW):
+     Captures directly from Windows Core Audio WASAPI in RAW mode
+     (`AUDCLNT_STREAMOPTIONS_RAW`, bypassing Windows APO enhancements/AGC) under
+     MMCSS "Pro Audio" priority — delivering bit-exact 24-bit ADC precision
+     (or 32-bit IEEE float) at the microphone's native sample rate (e.g. 48 kHz)
+     with ZERO 16-bit DirectShow truncation, ZERO 44.1kHz double resampling,
+     and ZERO lossy stereo AAC compression.
+  2. Lossless Mono Containers + Synced Master .WAV + Sub-ms QPC/UTC A/V Sync:
+     Defaults to QuickTime `.mov` (+faststart) with uncompressed 24-bit Mono PCM
+     (`pcm_s24le`) plus an optional sample-aligned studio master `.wav` sidecar,
+     with hardware QPC crystal-drift tracking so audio stays 100% bit-exact.
+  3. Live Studio dBFS Audio Meter (Peak + RMS + Peak Hold + Clip Latch + Mute Alert).
+  4. Native Win32 GDI Zero-Copy Triple-Buffered Viewfinder (30 / 60 FPS) &
+     low-latency MJPEG/NV12 capture (`-threads 2` / `-threads 1`).
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ from __future__ import annotations
 import ctypes
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -41,6 +40,39 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 if sys.platform == "win32":
     from ctypes import wintypes
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    from wasapi_audio import (
+        AudioMeterSnapshot,
+        WasapiAudioEngine,
+        WasapiTakeResult,
+        align_mono_wav_bit_exact,
+        list_wasapi_capture_devices,
+    )
+    HAS_WASAPI = (sys.platform == "win32")
+except Exception:
+    HAS_WASAPI = False
+    WasapiAudioEngine = None  # type: ignore[assignment,misc]
+    WasapiTakeResult = None  # type: ignore[assignment,misc]
+    AudioMeterSnapshot = None  # type: ignore[assignment,misc]
+
+try:
+    from uvc_camera import (
+        UsbSpeedInfo,
+        UvcPropertyState,
+        get_camera_focus,
+        probe_usb_speed_from_alt_name,
+        set_camera_focus,
+    )
+    HAS_UVC = (sys.platform == "win32")
+except Exception:
+    HAS_UVC = False
+    UsbSpeedInfo = None  # type: ignore[assignment,misc]
+    UvcPropertyState = None  # type: ignore[assignment,misc]
 
 try:
     from PIL import Image, ImageTk
@@ -78,6 +110,64 @@ QUALITY_PRESETS = {
         "maxrate": "35M",
         "bufsize": "50M",
     },
+}
+
+DEFAULT_AUDIO_FORMAT = "MOV · 24-bit PCM Mono (Studio Master — Recommended)"
+
+AUDIO_FORMAT_PRESETS: dict[str, dict] = {
+    "MOV · 24-bit PCM Mono (Studio Master — Recommended)": {
+        "ext": ".mov",
+        "codec": "pcm_s24le",
+        "bit_depth": 24,
+        "is_float": False,
+        "faststart": True,
+        "dshow_codec": "pcm_s24le",
+        "short": "24-bit PCM Mono",
+    },
+    "MOV · 32-bit Float PCM Mono (Max Headroom)": {
+        "ext": ".mov",
+        "codec": "pcm_f32le",
+        "bit_depth": 32,
+        "is_float": True,
+        "faststart": True,
+        "dshow_codec": "pcm_f32le",
+        "short": "32-bit Float Mono",
+    },
+    "MKV · 24-bit FLAC Mono (Lossless Compressed)": {
+        "ext": ".mkv",
+        "codec": "flac",
+        "bit_depth": 24,
+        "is_float": False,
+        "faststart": False,
+        "dshow_codec": "flac",
+        "short": "24-bit FLAC Mono",
+    },
+    "MKV · 24-bit PCM Mono (Uncompressed)": {
+        "ext": ".mkv",
+        "codec": "pcm_s24le",
+        "bit_depth": 24,
+        "is_float": False,
+        "faststart": False,
+        "dshow_codec": "pcm_s24le",
+        "short": "24-bit PCM Mono",
+    },
+    "MP4 · 24-bit ALAC Mono (Apple Lossless)": {
+        "ext": ".mp4",
+        "codec": "alac",
+        "bit_depth": 24,
+        "is_float": False,
+        "faststart": True,
+        "dshow_codec": "alac",
+        "short": "24-bit ALAC Mono",
+    },
+}
+
+DEFAULT_MONO_SOURCE = "Auto (Native Mono / L+R Sum)"
+
+MONO_SOURCE_OPTIONS: dict[str, str] = {
+    "Auto (Native Mono / L+R Sum)": "auto",
+    "Channel 1 (Left Only)": "ch1",
+    "Channel 2 (Right Only)": "ch2",
 }
 
 
@@ -417,6 +507,60 @@ def find_ffmpeg(custom_path: str = "") -> str | None:
     return None
 
 
+def find_ffprobe(ffmpeg_bin: str | None) -> str | None:
+    """Locate ffprobe.exe alongside ffmpeg.exe or on PATH."""
+    if ffmpeg_bin:
+        p = Path(ffmpeg_bin)
+        for name in ("ffprobe.exe", "ffprobe.EXE", "ffprobe"):
+            cand = p.with_name(name)
+            if cand.is_file():
+                return str(cand)
+    return shutil.which("ffprobe")
+
+
+def probe_video_timing(ffprobe_bin: str | None, video_path: Path) -> tuple[float, float]:
+    """Return `(duration_sec, start_time_sec)` for video stream 0 using ffprobe."""
+    if not ffprobe_bin or not video_path.is_file():
+        return 0.0, 0.0
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-hide_banner",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=duration,start_time:format=duration,start_time",
+                "-of", "json",
+                str(video_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode != 0:
+            return 0.0, 0.0
+        info = json.loads(res.stdout)
+        streams = info.get("streams") or []
+        fmt = info.get("format") or {}
+        dur = 0.0
+        start_t = 0.0
+        if streams:
+            s0 = streams[0]
+            if s0.get("duration") not in (None, "N/A"):
+                dur = float(s0["duration"])
+            if s0.get("start_time") not in (None, "N/A"):
+                start_t = float(s0["start_time"])
+        if dur <= 0.0 and fmt.get("duration") not in (None, "N/A"):
+            dur = float(fmt["duration"])
+        return dur, start_t
+    except Exception:
+        return 0.0, 0.0
+
+
 def parse_dshow_devices_with_alt(stderr_text: str) -> tuple[list[str], list[str], dict[str, str]]:
     """Parse DirectShow friendly names and ASCII @device Alternative names."""
     videos: list[str] = []
@@ -666,12 +810,26 @@ def probe_working_encoders(ffmpeg_bin: str) -> dict[str, str]:
     return available
 
 
-def build_video_encoder_flags(codec_key: str, preset_cfg: dict[str, str], fps: int) -> list[str]:
+def build_video_encoder_flags(
+    codec_key: str,
+    preset_cfg: dict[str, str],
+    fps: int,
+    input_pix_fmt: str = "",
+) -> list[str]:
     gop = max(12, fps // 2)
     cq = preset_cfg["cq"]
     bv = preset_cfg["bitrate"]
     maxr = preset_cfg["maxrate"]
     buf = preset_cfg["bufsize"]
+    # Keep NV12 native into NVENC to avoid 300 MB/s CPU planar conversion on 4K NV12
+    nvenc_pix_fmt = "nv12" if input_pix_fmt.lower() == "nv12" else "yuv420p"
+
+    rec709_flags = [
+        "-color_range", "tv",
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+    ]
 
     if codec_key == "h264_nvenc":
         return [
@@ -686,7 +844,8 @@ def build_video_encoder_flags(codec_key: str, preset_cfg: dict[str, str], fps: i
             "-profile:v", "high",
             "-bf", "2",
             "-g", str(gop),
-            "-pix_fmt", "yuv420p",
+            "-pix_fmt", nvenc_pix_fmt,
+            *rec709_flags,
         ]
     if codec_key == "h264_nvenc_legacy":
         return [
@@ -699,7 +858,8 @@ def build_video_encoder_flags(codec_key: str, preset_cfg: dict[str, str], fps: i
             "-bufsize", buf,
             "-profile:v", "high",
             "-g", str(gop),
-            "-pix_fmt", "yuv420p",
+            "-pix_fmt", nvenc_pix_fmt,
+            *rec709_flags,
         ]
     if codec_key == "hevc_nvenc":
         return [
@@ -712,7 +872,8 @@ def build_video_encoder_flags(codec_key: str, preset_cfg: dict[str, str], fps: i
             "-maxrate", maxr,
             "-bufsize", buf,
             "-g", str(gop),
-            "-pix_fmt", "yuv420p",
+            "-pix_fmt", nvenc_pix_fmt,
+            *rec709_flags,
         ]
     if codec_key == "h264_amf":
         return [
@@ -725,6 +886,7 @@ def build_video_encoder_flags(codec_key: str, preset_cfg: dict[str, str], fps: i
             "-profile:v", "high",
             "-g", str(gop),
             "-pix_fmt", "yuv420p",
+            *rec709_flags,
         ]
     if codec_key == "h264_qsv":
         return [
@@ -734,6 +896,7 @@ def build_video_encoder_flags(codec_key: str, preset_cfg: dict[str, str], fps: i
             "-maxrate", maxr,
             "-g", str(gop),
             "-pix_fmt", "nv12",
+            *rec709_flags,
         ]
     return [
         "-c:v", "libx264",
@@ -745,16 +908,79 @@ def build_video_encoder_flags(codec_key: str, preset_cfg: dict[str, str], fps: i
         "-bf", "2",
         "-g", str(gop),
         "-pix_fmt", "yuv420p",
+        *rec709_flags,
     ]
 
 
-def build_audio_filter(delay_ms: int) -> str:
+def build_preview_video_filter(cam_mode: CameraMode, focus_zoom: bool) -> str:
+    """
+    Build viewfinder filter:
+      - Normal: fast bilinear full-frame downscale to PREVIEW_W x PREVIEW_H BGR0.
+      - 1:1 Focus Zoom: native 1:1 sensor pixel crop centered horizontally and on
+        the upper-center eye line (38% from top) with ZERO downscaling softness.
+    """
+    if not focus_zoom:
+        return f"scale={PREVIEW_W}:{PREVIEW_H}:flags=fast_bilinear,format=bgr0"
+    cw = min(PREVIEW_W, cam_mode.width)
+    ch = min(PREVIEW_H, cam_mode.height)
+    cx = max(0, (cam_mode.width - cw) // 2)
+    cy = max(0, min(cam_mode.height - ch, int(round(cam_mode.height * 0.38 - ch / 2.0))))
+    if cw == PREVIEW_W and ch == PREVIEW_H:
+        return f"crop={cw}:{ch}:{cx}:{cy},format=bgr0"
+    return f"crop={cw}:{ch}:{cx}:{cy},scale={PREVIEW_W}:{PREVIEW_H}:flags=neighbor,format=bgr0"
+
+
+def build_recording_video_filter(cam_mode: CameraMode, want_preview: bool) -> tuple[str, str]:
+    """
+    Build recording video filter normalizing color signaling to proper Rec.709 TV range:
+      - MJPEG (`pc` full-range `yuvj*`): converts full -> TV range cleanly into Rec.709 `yuv420p`.
+      - Uncompressed NV12/YUYV422 (already `tv` range): tags Rec.709 with zero pixel conversion.
+    Returns `(filter_graph_fragment, output_video_map)`.
+    """
+    if cam_mode.fmt_kind == "vcodec":
+        rec_chain = (
+            "scale=in_range=full:out_range=tv:in_color_matrix=bt709:out_color_matrix=bt709,"
+            "format=yuv420p,"
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        )
+    else:
+        rec_chain = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+
+    if want_preview:
+        frag = (
+            f"[0:v]split=2[v_raw][v_prev];"
+            f"[v_raw]{rec_chain}[v_rec];"
+            f"[v_prev]scale={PREVIEW_W}:{PREVIEW_H}:flags=fast_bilinear,format=bgr0[v_out]"
+        )
+        return frag, "[v_rec]"
+    return f"[0:v]{rec_chain}[v_rec]", "[v_rec]"
+
+
+def build_audio_filter(delay_ms: int, mono_source: str = "auto") -> str:
+    """
+    Build clean single-channel (mono) audio filter chain for DirectShow fallback.
+    Uses gentle drift correction (`async=1:min_comp=0.010`) instead of aggressive
+    `async=1000` sample warping.
+    """
+    stages: list[str] = []
+    if mono_source == "ch1":
+        stages.append("pan=mono|c0=c0")
+    elif mono_source == "ch2":
+        stages.append("pan=mono|c0=c1")
+    else:
+        stages.append("aformat=channel_layouts=mono")
+
     if delay_ms > 0:
-        return f"adelay={delay_ms}:all=1,aresample=async=1000:first_pts=0"
-    if delay_ms < 0:
+        stages.append(f"adelay={delay_ms}:all=1")
+        stages.append("aresample=async=1:min_comp=0.010:first_pts=0")
+    elif delay_ms < 0:
         trim_sec = abs(delay_ms) / 1000.0
-        return f"atrim=start={trim_sec:.3f},asetpts=PTS-STARTPTS,aresample=async=1000"
-    return "aresample=async=1000:first_pts=0"
+        stages.append(f"atrim=start={trim_sec:.3f}")
+        stages.append("asetpts=PTS-STARTPTS")
+        stages.append("aresample=async=1:min_comp=0.010")
+    else:
+        stages.append("aresample=async=1:min_comp=0.010:first_pts=0")
+    return ",".join(stages)
 
 
 def build_dshow_attempt_chain(
@@ -764,15 +990,21 @@ def build_dshow_attempt_chain(
     include_audio: bool,
     alt_map: dict[str, str],
     low_latency_preview_only: bool = False,
+    wallclock_video_only: bool = False,
 ) -> list[tuple[str, list[str], bool]]:
     """
     Build DirectShow input argument attempts with:
-      - `-use_video_device_timestamps false` (1:1 shared DirectShow reference clock)
-      - `-threads 2` (for MJPEG) or `-threads 1` (for raw NV12/YUYV422) so FFmpeg
-        does NOT spawn 16 frame-threads (~533ms decoder queue delay!) on multi-core PCs
-      - `-analyzeduration` cap + `-fflags nobuffer` (in preview) for near-zero startup lag
+      - When `wallclock_video_only=True` (paired with native WASAPI RAW audio):
+        captures video-only stamped with `-use_wallclock_as_timestamps 1` so
+        FFmpeg logs exact UTC epoch `Input #0 ... start:` for sub-ms alignment
+        to WASAPI hardware QPC timestamps.
+      - When `include_audio=True` (DirectShow fallback): explicitly requests
+        native 48 kHz / 16-bit / 1-ch mono so DirectShow never silently drops
+        to 44.1 kHz stereo.
+      - `-threads 2` (MJPEG) / `-threads 1` (raw NV12/YUYV422) to eliminate the
+        16-frame (~533ms) multi-thread decoder lag.
     """
-    has_mic = include_audio and bool(mic_friendly) and mic_friendly != "None (Video Only)"
+    has_mic = (not wallclock_video_only) and include_audio and bool(mic_friendly) and mic_friendly != "None (Video Only)"
     cam_alt = alt_map.get(cam_friendly, cam_friendly)
     mic_alt = alt_map.get(mic_friendly, mic_friendly)
 
@@ -783,6 +1015,7 @@ def build_dshow_attempt_chain(
         use_alt_names: bool,
         use_audio_buf: bool,
         use_vdt_flag: bool = True,
+        explicit_mono_48k: bool = True,
     ) -> tuple[list[str], bool]:
         c_id = cam_alt if use_alt_names else cam_friendly
         m_id = mic_alt if use_alt_names else mic_friendly
@@ -791,16 +1024,24 @@ def build_dshow_attempt_chain(
         # pipeline vs 16-frame = 533ms default!), 1 thread for zero-decode raw NV12/YUYV422.
         dec_threads = "2" if fk == "vcodec" else "1"
 
+        # Ensure probesize exceeds at least 2 full uncompressed frames (4K NV12 = 12.4 MB/frame!)
+        if fk == "pixel_format" and mode.width >= 2560:
+            probe_sz = "32M"
+        elif fk == "pixel_format" and mode.width >= 1920:
+            probe_sz = "16M"
+        else:
+            probe_sz = "4M" if low_latency_preview_only else "8M"
+
         args: list[str] = []
         if low_latency_preview_only:
-            args += ["-fflags", "nobuffer", "-analyzeduration", "150000", "-probesize", "4M"]
+            args += ["-fflags", "nobuffer", "-analyzeduration", "150000", "-probesize", probe_sz]
         else:
-            args += ["-analyzeduration", "250000", "-probesize", "5M"]
+            args += ["-analyzeduration", "250000", "-probesize", probe_sz]
 
-        if not use_vdt_flag:
+        if wallclock_video_only or not use_vdt_flag:
             args += ["-use_wallclock_as_timestamps", "1"]
 
-        q_size = "64" if low_latency_preview_only else "1024"
+        q_size = "64" if low_latency_preview_only else ("256" if fk == "pixel_format" and mode.width >= 2560 else "512")
         rt_buf = "256M" if low_latency_preview_only else "512M"
 
         args += [
@@ -809,7 +1050,7 @@ def build_dshow_attempt_chain(
             "-rtbufsize", rt_buf,
             "-thread_queue_size", q_size,
         ]
-        if use_vdt_flag:
+        if use_vdt_flag and not wallclock_video_only:
             args += ["-use_video_device_timestamps", "false"]
         if fk == "pixel_format":
             args += ["-pixel_format", fv]
@@ -820,15 +1061,24 @@ def build_dshow_attempt_chain(
             args += ["-framerate", fps_str]
 
         if has_mic:
+            audio_fmt_args = (
+                ["-sample_rate", "48000", "-sample_size", "16", "-channels", "1"]
+                if explicit_mono_48k
+                else []
+            )
             if ":" not in c_id and ":" not in m_id:
+                args += audio_fmt_args
                 if use_audio_buf:
                     args += ["-audio_buffer_size", "50"]
                 args += ["-i", f"video={c_id}:audio={m_id}"]
                 return args, False
             else:
-                dual = ["-use_wallclock_as_timestamps", "1", *args, "-i", f"video={c_id}",
-                        "-use_wallclock_as_timestamps", "1", "-f", "dshow",
-                        "-rtbufsize", "128M", "-thread_queue_size", "512"]
+                dual = [
+                    "-use_wallclock_as_timestamps", "1", *args, "-i", f"video={c_id}",
+                    "-use_wallclock_as_timestamps", "1", "-f", "dshow",
+                    "-rtbufsize", "128M", "-thread_queue_size", "512",
+                    *audio_fmt_args,
+                ]
                 if use_audio_buf:
                     dual += ["-audio_buffer_size", "50"]
                 dual += ["-i", f"audio={m_id}"]
@@ -839,21 +1089,21 @@ def build_dshow_attempt_chain(
 
     attempts: list[tuple[str, list[str], bool]] = []
 
-    a1, d1 = make_input(mode.fmt_kind, mode.fmt_val, str(mode.nominal_fps), False, True, True)
+    a1, d1 = make_input(mode.fmt_kind, mode.fmt_val, str(mode.nominal_fps), False, True, True, True)
     attempts.append((f"{mode.resolution}@{mode.nominal_fps} ({mode.fmt_val})", a1, d1))
 
     if mode.raw_fps_str and mode.raw_fps_str != str(mode.nominal_fps):
-        a2, d2 = make_input(mode.fmt_kind, mode.fmt_val, mode.raw_fps_str, False, True, True)
+        a2, d2 = make_input(mode.fmt_kind, mode.fmt_val, mode.raw_fps_str, False, True, True, True)
         attempts.append((f"{mode.resolution}@{mode.raw_fps_str} ({mode.fmt_val} exact clock)", a2, d2))
 
-    a3, d3 = make_input(mode.fmt_kind, mode.fmt_val, None, False, False, True)
+    a3, d3 = make_input(mode.fmt_kind, mode.fmt_val, None, False, False, True, True)
     attempts.append((f"{mode.resolution} ({mode.fmt_val} native pin clock)", a3, d3))
 
     if cam_alt != cam_friendly or (has_mic and mic_alt != mic_friendly):
-        a4, d4 = make_input(mode.fmt_kind, mode.fmt_val, str(mode.nominal_fps), True, False, True)
+        a4, d4 = make_input(mode.fmt_kind, mode.fmt_val, str(mode.nominal_fps), True, False, True, False)
         attempts.append((f"{mode.resolution}@{mode.nominal_fps} ({mode.fmt_val} via hardware ID)", a4, d4))
 
-    a5, d5 = make_input(mode.fmt_kind, mode.fmt_val, str(mode.nominal_fps), True, False, False)
+    a5, d5 = make_input(mode.fmt_kind, mode.fmt_val, str(mode.nominal_fps), True, False, False, False)
     attempts.append((f"{mode.resolution}@{mode.nominal_fps} (legacy wallclock)", a5, d5))
 
     return attempts
@@ -862,8 +1112,8 @@ def build_dshow_attempt_chain(
 class Simple4KRecorderApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Simple 4K Studio Recorder v4 (60fps Zero-Copy GDI Viewfinder + GPU)")
-        self.root.geometry("1000x845")
+        self.root.title("Simple 4K Studio Recorder v4 (60fps Zero-Copy GDI + Lossless Mono WASAPI + GPU)")
+        self.root.geometry("980x850")
         self.root.minsize(920, 780)
         self.root.configure(bg="#14161a")
 
@@ -876,9 +1126,11 @@ class Simple4KRecorderApp:
                 pass
 
         self.gdi_renderer = Win32GdiVideoRenderer(PREVIEW_W, PREVIEW_H)
+        self.audio_engine = WasapiAudioEngine() if (HAS_WASAPI and WasapiAudioEngine is not None) else None
 
         self.config_data = self._load_config()
         self.ffmpeg_bin = find_ffmpeg(self.config_data.get("ffmpeg_bin", ""))
+        self.ffprobe_bin = find_ffprobe(self.ffmpeg_bin)
         self.encoders_map: dict[str, str] = {"CPU x264 (Software Fallback)": "libx264"}
         self.alt_device_map: dict[str, str] = {}
         self.camera_modes: list[CameraMode] = list(FALLBACK_KIYO_MODES)
@@ -892,7 +1144,17 @@ class Simple4KRecorderApp:
         self.proc_launch_ts: float = 0.0
         self.record_start_ts: float = 0.0
         self.active_mkv_path: Path | None = None
-        self.active_mp4_path: Path | None = None
+        self.active_raw_wav_path: Path | None = None
+        self.active_synced_wav_path: Path | None = None
+        self.active_master_wav_path: Path | None = None
+        self.active_final_path: Path | None = None
+        self.active_using_wasapi: bool = False
+        self.active_has_audio: bool = False
+        self.active_audio_preset: dict = AUDIO_FORMAT_PRESETS[DEFAULT_AUDIO_FORMAT]
+        self.active_audio_delay_ms: int = 0
+        self.active_save_master_wav: bool = True
+        self.active_video_start_utc: float | None = None
+        self._parsing_input0: bool = False
         self.auto_stop_after_sec: int | None = None
         self.open_after_remux: bool = False
         self.countdown_cancel: bool = False
@@ -903,11 +1165,24 @@ class Simple4KRecorderApp:
         self.pending_target_mode: str = "idle"
         self.pending_expect_pipe: bool = False
 
+        # Live UVC Focus & 1:1 Focus-Check Zoom state
+        self.focus_supported: bool = False
+        self.focus_min: int = 1
+        self.focus_max: int = 450
+        self.focus_step: int = 1
+        self.focus_zoom_active: bool = False
+        self._focus_programmatic: bool = False
+        self._focus_debounce_after_id: str | None = None
+        self._focus_write_lock = threading.Lock()
+        self._focus_pending_cmd: tuple[str, int, bool] | None = None
+        self._focus_worker_running: bool = False
+
         self._setup_styles()
         self._build_ui()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._initialize_backends)
+        self.root.after(60, self._audio_meter_tick)
         if not self.gdi_renderer.is_win32_active:
             self.root.after(16, self._fallback_ui_frame_tick)
 
@@ -927,11 +1202,17 @@ class Simple4KRecorderApp:
             "camera_mode": self.mode_var.get(),
             "encoder": self.enc_var.get(),
             "quality": self.qual_var.get(),
+            "audio_format": self.audio_fmt_var.get(),
+            "mono_source": self.mono_src_var.get(),
+            "save_master_wav": self.save_wav_var.get(),
             "audio_delay_ms": self.delay_var.get(),
             "countdown_sec": self.countdown_var.get(),
             "live_preview_rec": self.live_prev_var.get(),
             "force_cfr_pad": self.cfr_pad_var.get(),
             "output_dir": self.outdir_var.get(),
+            "focus_manual_enabled": bool(self.focus_supported and not self.focus_auto_var.get()),
+            "focus_manual_value": int(self.focus_val_var.get()),
+            "focus_manual_camera": self.video_var.get().strip(),
         }
         try:
             CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -965,10 +1246,20 @@ class Simple4KRecorderApp:
 
     def _build_ui(self) -> None:
         top = ttk.Frame(self.root)
-        top.pack(fill="x", padx=16, pady=(12, 6))
+        top.pack(fill="x", padx=16, pady=(10, 4))
         ttk.Label(top, text="Simple 4K Studio Recorder v4", style="Header.TLabel").pack(side="left")
         self.ffmpeg_btn = ttk.Button(top, text="Locate ffmpeg.exe...", command=self._browse_ffmpeg)
         self.ffmpeg_btn.pack(side="right")
+        self.usb_badge = tk.Label(
+            top,
+            text=" Checking USB speed... ",
+            bg="#1f2937",
+            fg="#9ca3af",
+            font=("Consolas", 9, "bold"),
+            padx=8,
+            pady=3,
+        )
+        self.usb_badge.pack(side="right", padx=(0, 10))
 
         # Dedicated Win32 HWND Video Surface (resizable 16:9)
         preview_wrap = tk.Frame(self.root, bg="#000000", bd=1, relief="solid")
@@ -976,8 +1267,8 @@ class Simple4KRecorderApp:
 
         self.video_surface = tk.Frame(
             preview_wrap,
-            width=PREVIEW_W,
-            height=PREVIEW_H,
+            width=768,
+            height=432,
             bg="#000000",
         )
         self.video_surface.pack(fill="both", expand=True)
@@ -1019,7 +1310,7 @@ class Simple4KRecorderApp:
 
         self.stop_btn = ttk.Button(
             ctrl,
-            text="■ STOP & SAVE MP4",
+            text="■ STOP & SAVE MOV",
             style="Stop.TButton",
             command=self._stop_active_process,
             state="disabled",
@@ -1035,10 +1326,171 @@ class Simple4KRecorderApp:
         self.rec_btn.pack(side="right", padx=(0, 10))
 
         # Settings Card
-        card = ttk.Frame(self.root, style="Card.TFrame", padding=12)
-        card.pack(fill="x", side="bottom", padx=16, pady=8)
+        card = ttk.Frame(self.root, style="Card.TFrame", padding=(12, 8))
+        card.pack(fill="x", side="bottom", padx=16, pady=(4, 6))
         for col in (1, 3):
             card.columnconfigure(col, weight=1)
+
+        # Live Studio Audio Meter Bar (directly below viewfinder, above Settings Card)
+        meter_card = tk.Frame(self.root, bg="#111318", bd=1, relief="solid", padx=10, pady=5)
+        meter_card.pack(fill="x", side="bottom", padx=16, pady=(2, 2))
+
+        meter_top = tk.Frame(meter_card, bg="#111318")
+        meter_top.pack(fill="x")
+        tk.Label(
+            meter_top,
+            text="MONO AUDIO",
+            bg="#1e293b",
+            fg="#93c5fd",
+            font=("Consolas", 8, "bold"),
+            padx=6,
+            pady=1,
+        ).pack(side="left", padx=(0, 8))
+
+        self.audio_info_var = tk.StringVar(value="Initializing native WASAPI RAW mono monitor...")
+        tk.Label(
+            meter_top,
+            textvariable=self.audio_info_var,
+            bg="#111318",
+            fg="#cbd5e1",
+            font=("Consolas", 9),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        self.clip_badge = tk.Label(
+            meter_top,
+            text=" OK ",
+            bg="#14532d",
+            fg="#86efac",
+            font=("Consolas", 8, "bold"),
+            padx=6,
+            pady=1,
+            cursor="hand2",
+        )
+        self.clip_badge.pack(side="right", padx=(8, 0))
+        self.clip_badge.bind("<Button-1>", lambda _e: self._clear_audio_clip_latch())
+
+        self.meter_canvas = tk.Canvas(
+            meter_card,
+            height=18,
+            bg="#090b0f",
+            highlightthickness=1,
+            highlightbackground="#272c36",
+            cursor="hand2",
+        )
+        self.meter_canvas.pack(fill="x", pady=(4, 0))
+        self.meter_canvas.bind("<Button-1>", lambda _e: self._clear_audio_clip_latch())
+
+        # Live Lens Focus & 1:1 Pixel Focus-Check Toolbar (directly under viewfinder)
+        focus_bar = tk.Frame(self.root, bg="#111318", bd=1, relief="solid", padx=10, pady=4)
+        focus_bar.pack(fill="x", side="bottom", padx=16, pady=(2, 2))
+
+        tk.Label(
+            focus_bar,
+            text="LENS FOCUS",
+            bg="#1e293b",
+            fg="#93c5fd",
+            font=("Consolas", 8, "bold"),
+            padx=6,
+            pady=1,
+        ).pack(side="left", padx=(0, 8))
+
+        self.focus_auto_var = tk.BooleanVar(value=True)
+        self.focus_auto_chk = tk.Checkbutton(
+            focus_bar,
+            text="Auto Focus",
+            variable=self.focus_auto_var,
+            command=self._on_focus_auto_toggled,
+            bg="#111318",
+            fg="#e5e7eb",
+            activebackground="#111318",
+            activeforeground="#ffffff",
+            selectcolor="#1e293b",
+            font=("Segoe UI", 9),
+            bd=0,
+            highlightthickness=0,
+        )
+        self.focus_auto_chk.pack(side="left", padx=(0, 8))
+
+        self.focus_minus_btn = tk.Button(
+            focus_bar,
+            text="−",
+            command=lambda: self._nudge_manual_focus(-2),
+            bg="#1f2937",
+            fg="#e5e7eb",
+            activebackground="#374151",
+            activeforeground="#ffffff",
+            font=("Consolas", 10, "bold"),
+            bd=0,
+            padx=7,
+            pady=0,
+            cursor="hand2",
+        )
+        self.focus_minus_btn.pack(side="left", padx=(0, 4))
+
+        self.focus_val_var = tk.IntVar(value=100)
+        self.focus_scale = tk.Scale(
+            focus_bar,
+            from_=1,
+            to=450,
+            orient="horizontal",
+            variable=self.focus_val_var,
+            command=self._on_focus_slider_moved,
+            showvalue=False,
+            bg="#111318",
+            fg="#93c5fd",
+            troughcolor="#1f2937",
+            activebackground="#60a5fa",
+            highlightthickness=0,
+            bd=0,
+            sliderrelief="flat",
+            sliderlength=16,
+            width=12,
+        )
+        self.focus_scale.pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+        self.focus_plus_btn = tk.Button(
+            focus_bar,
+            text="+",
+            command=lambda: self._nudge_manual_focus(2),
+            bg="#1f2937",
+            fg="#e5e7eb",
+            activebackground="#374151",
+            activeforeground="#ffffff",
+            font=("Consolas", 10, "bold"),
+            bd=0,
+            padx=7,
+            pady=0,
+            cursor="hand2",
+        )
+        self.focus_plus_btn.pack(side="left", padx=(0, 8))
+
+        self.focus_readout_var = tk.StringVar(value="Probing lens...")
+        tk.Label(
+            focus_bar,
+            textvariable=self.focus_readout_var,
+            bg="#111318",
+            fg="#cbd5e1",
+            font=("Consolas", 9),
+            width=15,
+            anchor="w",
+        ).pack(side="left", padx=(0, 8))
+
+        self.zoom_btn = tk.Button(
+            focus_bar,
+            text="1:1 Focus Zoom (Eyes)",
+            command=self._toggle_focus_zoom,
+            bg="#1d4ed8",
+            fg="#ffffff",
+            activebackground="#2563eb",
+            activeforeground="#ffffff",
+            font=("Segoe UI Semibold", 9),
+            bd=0,
+            padx=10,
+            pady=2,
+            cursor="hand2",
+        )
+        self.zoom_btn.pack(side="right")
 
         # Row 0: Camera & Mic
         ttk.Label(card, text="4K Camera:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
@@ -1051,6 +1503,7 @@ class Simple4KRecorderApp:
         self.audio_var = tk.StringVar(value=self.config_data.get("audio_device", ""))
         self.audio_cb = ttk.Combobox(card, textvariable=self.audio_var, state="readonly")
         self.audio_cb.grid(row=0, column=3, sticky="ew", pady=4)
+        self.audio_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_microphone_changed())
 
         # Row 1: Verified Hardware Mode + Camera Exposure / UVC Settings button
         ttk.Label(card, text="Verified Mode:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
@@ -1094,10 +1547,56 @@ class Simple4KRecorderApp:
         )
         self.qual_cb.grid(row=2, column=3, sticky="ew", pady=4)
 
-        # Row 3: Audio Sync Delay (ms) & Countdown Timer
-        ttk.Label(card, text="Mic Sync Delay (ms):").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=4)
+        # Row 3: Lossless Mono Audio Format & Source / Master WAV Sidecar
+        ttk.Label(card, text="Lossless Audio:").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=4)
+        saved_afmt = self.config_data.get("audio_format", DEFAULT_AUDIO_FORMAT)
+        if saved_afmt not in AUDIO_FORMAT_PRESETS:
+            saved_afmt = DEFAULT_AUDIO_FORMAT
+        self.audio_fmt_var = tk.StringVar(value=saved_afmt)
+        self.audio_fmt_cb = ttk.Combobox(
+            card,
+            textvariable=self.audio_fmt_var,
+            values=list(AUDIO_FORMAT_PRESETS.keys()),
+            state="readonly",
+        )
+        self.audio_fmt_cb.grid(row=3, column=1, sticky="ew", padx=(0, 12), pady=4)
+        self.audio_fmt_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_stop_btn_label())
+
+        ttk.Label(card, text="Mono Input:").grid(row=3, column=2, sticky="w", padx=(0, 8), pady=4)
+        audio_opts_frame = ttk.Frame(card, style="Card.TFrame")
+        audio_opts_frame.grid(row=3, column=3, sticky="ew", pady=4)
+
+        saved_msrc = self.config_data.get("mono_source", DEFAULT_MONO_SOURCE)
+        if saved_msrc not in MONO_SOURCE_OPTIONS:
+            saved_msrc = DEFAULT_MONO_SOURCE
+        self.mono_src_var = tk.StringVar(value=saved_msrc)
+        self.mono_src_cb = ttk.Combobox(
+            audio_opts_frame,
+            textvariable=self.mono_src_var,
+            values=list(MONO_SOURCE_OPTIONS.keys()),
+            width=25,
+            state="readonly",
+        )
+        self.mono_src_cb.pack(side="left", fill="x", expand=True)
+        self.mono_src_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_mono_source_changed())
+
+        self.save_wav_var = tk.BooleanVar(value=bool(self.config_data.get("save_master_wav", True)))
+        ttk.Checkbutton(
+            audio_opts_frame,
+            text="+ Master .WAV",
+            variable=self.save_wav_var,
+        ).pack(side="left", padx=(8, 6))
+
+        ttk.Button(
+            audio_opts_frame,
+            text="Mic Gain...",
+            command=self._open_windows_mic_settings,
+        ).pack(side="left")
+
+        # Row 4: Audio Sync Delay (ms) & Countdown Timer
+        ttk.Label(card, text="Mic Sync Delay (ms):").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
         sync_frame = ttk.Frame(card, style="Card.TFrame")
-        sync_frame.grid(row=3, column=1, sticky="ew", padx=(0, 12), pady=4)
+        sync_frame.grid(row=4, column=1, sticky="ew", padx=(0, 12), pady=4)
 
         self.delay_var = tk.IntVar(value=int(self.config_data.get("audio_delay_ms", 150)))
         self.delay_spin = ttk.Spinbox(
@@ -1109,11 +1608,11 @@ class Simple4KRecorderApp:
             width=8,
         )
         self.delay_spin.pack(side="left")
-        ttk.Label(sync_frame, text=" (+ delays RODE to match cam)").pack(side="left", padx=(4, 0))
+        ttk.Label(sync_frame, text=" (+ delays mic to match cam)").pack(side="left", padx=(4, 0))
 
-        ttk.Label(card, text="Start Timer:").grid(row=3, column=2, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(card, text="Start Timer:").grid(row=4, column=2, sticky="w", padx=(0, 8), pady=4)
         timer_frame = ttk.Frame(card, style="Card.TFrame")
-        timer_frame.grid(row=3, column=3, sticky="ew", pady=4)
+        timer_frame.grid(row=4, column=3, sticky="ew", pady=4)
 
         self.countdown_var = tk.StringVar(value=str(self.config_data.get("countdown_sec", "0s (Instant)")))
         self.countdown_cb = ttk.Combobox(
@@ -1139,16 +1638,18 @@ class Simple4KRecorderApp:
             variable=self.cfr_pad_var,
         ).pack(side="left", padx=(10, 0))
 
-        # Row 4: Output Folder
-        ttk.Label(card, text="Save Folder:").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
+        # Row 5: Output Folder
+        ttk.Label(card, text="Save Folder:").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=4)
         out_frame = ttk.Frame(card, style="Card.TFrame")
-        out_frame.grid(row=4, column=1, columnspan=3, sticky="ew", pady=4)
+        out_frame.grid(row=5, column=1, columnspan=3, sticky="ew", pady=4)
 
         default_dir = self.config_data.get("output_dir", str(DEFAULT_OUTPUT_DIR))
         self.outdir_var = tk.StringVar(value=default_dir)
         ttk.Entry(out_frame, textvariable=self.outdir_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
         ttk.Button(out_frame, text="Browse...", command=self._browse_outdir).pack(side="left", padx=(0, 6))
         ttk.Button(out_frame, text="Open Folder", command=self._open_outdir).pack(side="left")
+
+        self._update_stop_btn_label()
 
     def _show_overlay_message(self, text: str, fg: str = "#7d8594", font: tuple = ("Segoe UI", 12)) -> None:
         self.gdi_renderer.stop_session()
@@ -1180,9 +1681,13 @@ class Simple4KRecorderApp:
                     videos[0] if videos else ""
                 )
             modes, raw_report = self._query_camera_modes_sync(target_cam, alt_map) if target_cam else ([], "")
+            usb_info = probe_usb_speed_from_alt_name(alt_map.get(target_cam, "")) if (HAS_UVC and target_cam) else None
+            focus_state = get_camera_focus(target_cam) if (HAS_UVC and target_cam) else None
             self.root.after(
                 0,
-                lambda: self._apply_backend_discovery(encoders, videos, audios, alt_map, modes, raw_report),
+                lambda: self._apply_backend_discovery(
+                    encoders, videos, audios, alt_map, modes, raw_report, usb_info, focus_state
+                ),
             )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1243,6 +1748,8 @@ class Simple4KRecorderApp:
         alt_map: dict[str, str],
         modes: list[CameraMode],
         raw_report: str,
+        usb_info: UsbSpeedInfo | None = None,
+        focus_state: UvcPropertyState | None = None,
     ) -> None:
         self.alt_device_map = alt_map
         self.encoders_map = encoders
@@ -1256,13 +1763,397 @@ class Simple4KRecorderApp:
 
         self._populate_device_combos(videos, audios)
         self._apply_scanned_modes(modes, raw_report)
+        self._apply_usb_speed_badge(usb_info)
+        self._apply_focus_state(focus_state, restore_saved_manual=True)
+        self._start_audio_monitor_async()
 
         self._show_overlay_message("Preview Idle — Click 'Toggle Preview' or 'Start Recording'")
         gpu_tag = self.enc_var.get().split("(")[0].strip()
         renderer_tag = "Win32 GDI Zero-Copy" if self.gdi_renderer.is_win32_active else "Tk Fallback"
+        audio_tag = "WASAPI RAW Lossless Mono" if self.audio_engine is not None else "DirectShow Lossless Mono"
         self.status_var.set(
-            f"Ready | {gpu_tag} | Viewfinder: {renderer_tag} | {len(self.camera_modes)} verified USB mode(s)"
+            f"Ready | {gpu_tag} | {audio_tag} | Viewfinder: {renderer_tag} | {len(self.camera_modes)} USB mode(s)"
         )
+
+    # ------------------------------------------------------------------
+    # USB SuperSpeed Indicator & Live UVC Manual Focus Controls
+    # ------------------------------------------------------------------
+    def _apply_usb_speed_badge(self, usb_info: UsbSpeedInfo | None) -> None:
+        if usb_info is None or not usb_info.found:
+            cam = self.video_var.get().strip()
+            alt = self.alt_device_map.get(cam, "")
+            if "device_sw_" in alt.lower() or "virtual" in cam.lower() or "broadcast" in cam.lower():
+                self.usb_badge.configure(text=" Virtual Camera ", bg="#1f2937", fg="#94a3b8")
+            else:
+                self.usb_badge.configure(text=" USB Speed: Unknown ", bg="#1f2937", fg="#9ca3af")
+            return
+
+        if usb_info.is_usb3:
+            self.usb_badge.configure(
+                text=f" ✓ {usb_info.speed_label} · {usb_info.detail} ",
+                bg="#14532d",
+                fg="#86efac",
+            )
+        else:
+            self.usb_badge.configure(
+                text=f" ⚠ {usb_info.speed_label} — Plug into USB 3.0 for 4K/RAW! ",
+                bg="#991b1b",
+                fg="#fecaca",
+            )
+
+    def _apply_focus_state(
+        self,
+        focus_state: UvcPropertyState | None,
+        restore_saved_manual: bool = False,
+    ) -> None:
+        if focus_state is None or not focus_state.supported:
+            self.focus_supported = False
+            self.focus_readout_var.set("No UVC Focus")
+            self.focus_auto_chk.configure(state="disabled")
+            self.focus_scale.configure(state="disabled")
+            self.focus_minus_btn.configure(state="disabled")
+            self.focus_plus_btn.configure(state="disabled")
+            return
+
+        self.focus_supported = True
+        self.focus_min = focus_state.min_val
+        self.focus_max = focus_state.max_val
+        self.focus_step = focus_state.step
+        self.focus_auto_chk.configure(state="normal")
+        self.focus_scale.configure(state="normal", from_=self.focus_min, to=self.focus_max)
+        self.focus_minus_btn.configure(state="normal")
+        self.focus_plus_btn.configure(state="normal")
+
+        cam = self.video_var.get().strip()
+        want_restore_manual = (
+            restore_saved_manual
+            and bool(self.config_data.get("focus_manual_enabled", False))
+            and self.config_data.get("focus_manual_camera", "") == cam
+        )
+        if want_restore_manual:
+            saved_val = int(self.config_data.get("focus_manual_value", focus_state.value))
+            saved_val = max(self.focus_min, min(self.focus_max, saved_val))
+            self._focus_programmatic = True
+            try:
+                self.focus_auto_var.set(False)
+                self.focus_val_var.set(saved_val)
+            finally:
+                self._focus_programmatic = False
+            self.focus_readout_var.set(f"{saved_val} (MANUAL)")
+            self._enqueue_uvc_focus_write(cam, saved_val, auto=False)
+            return
+
+        self._focus_programmatic = True
+        try:
+            self.focus_auto_var.set(focus_state.is_auto)
+            self.focus_val_var.set(focus_state.value)
+        finally:
+            self._focus_programmatic = False
+        mode_tag = "AUTO" if focus_state.is_auto else "MANUAL"
+        self.focus_readout_var.set(f"{focus_state.value} ({mode_tag})")
+
+    def _enqueue_uvc_focus_write(self, cam: str, value: int, auto: bool) -> None:
+        if not HAS_UVC or not cam:
+            return
+        with self._focus_write_lock:
+            self._focus_pending_cmd = (cam, int(value), bool(auto))
+            if self._focus_worker_running:
+                return
+            self._focus_worker_running = True
+
+        def worker() -> None:
+            while True:
+                with self._focus_write_lock:
+                    cmd = self._focus_pending_cmd
+                    self._focus_pending_cmd = None
+                    if cmd is None:
+                        self._focus_worker_running = False
+                        return
+                c_name, f_val, f_auto = cmd
+                try:
+                    set_camera_focus(c_name, f_val, auto=f_auto)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_focus_auto_toggled(self) -> None:
+        if self._focus_programmatic or not self.focus_supported:
+            return
+        cam = self.video_var.get().strip()
+        is_auto = bool(self.focus_auto_var.get())
+        if is_auto:
+            val = int(self.focus_val_var.get())
+            self.focus_readout_var.set(f"{val} (AUTO)")
+            self._enqueue_uvc_focus_write(cam, val, auto=True)
+            self._save_config()
+            return
+
+        # Switching Auto -> Manual: read live hardware AF distance first so focus locks cleanly in place
+        def lock_current() -> None:
+            st = get_camera_focus(cam) if HAS_UVC else None
+            val = st.value if (st and st.supported) else int(self.focus_val_var.get())
+            val = max(self.focus_min, min(self.focus_max, val))
+            set_camera_focus(cam, val, auto=False)
+
+            def sync_ui() -> None:
+                self._focus_programmatic = True
+                try:
+                    self.focus_val_var.set(val)
+                finally:
+                    self._focus_programmatic = False
+                self.focus_readout_var.set(f"{val} (MANUAL)")
+                self._save_config()
+
+            self.root.after(0, sync_ui)
+
+        threading.Thread(target=lock_current, daemon=True).start()
+
+    def _on_focus_slider_moved(self, raw_val: str) -> None:
+        if self._focus_programmatic or not self.focus_supported:
+            return
+        try:
+            val = int(round(float(raw_val)))
+        except Exception:
+            return
+        val = max(self.focus_min, min(self.focus_max, val))
+
+        if self.focus_auto_var.get():
+            self._focus_programmatic = True
+            try:
+                self.focus_auto_var.set(False)
+            finally:
+                self._focus_programmatic = False
+        self.focus_readout_var.set(f"{val} (MANUAL)")
+
+        if self._focus_debounce_after_id is not None:
+            try:
+                self.root.after_cancel(self._focus_debounce_after_id)
+            except Exception:
+                pass
+        cam = self.video_var.get().strip()
+        self._focus_debounce_after_id = self.root.after(
+            35,
+            lambda c=cam, v=val: self._commit_manual_focus(c, v),
+        )
+
+    def _commit_manual_focus(self, cam: str, val: int) -> None:
+        self._focus_debounce_after_id = None
+        self._enqueue_uvc_focus_write(cam, val, auto=False)
+        self._save_config()
+
+    def _nudge_manual_focus(self, delta: int) -> None:
+        if not self.focus_supported:
+            return
+        val = max(self.focus_min, min(self.focus_max, int(self.focus_val_var.get()) + delta))
+        self._focus_programmatic = True
+        try:
+            self.focus_auto_var.set(False)
+            self.focus_val_var.set(val)
+        finally:
+            self._focus_programmatic = False
+        self.focus_readout_var.set(f"{val} (MANUAL)")
+        self._enqueue_uvc_focus_write(self.video_var.get().strip(), val, auto=False)
+        self._save_config()
+
+    def _update_zoom_button_ui(self) -> None:
+        if self.focus_zoom_active:
+            self.zoom_btn.configure(
+                text="✕ Exit 1:1 Focus Zoom",
+                bg="#d97706",
+                activebackground="#f59e0b",
+            )
+        else:
+            self.zoom_btn.configure(
+                text="1:1 Focus Zoom (Eyes)",
+                bg="#1d4ed8",
+                activebackground="#2563eb",
+            )
+
+    def _toggle_focus_zoom(self) -> None:
+        if self.mode not in ("idle", "preview"):
+            return
+        if not self._validate_ready():
+            return
+
+        self.focus_zoom_active = not self.focus_zoom_active
+        self._update_zoom_button_ui()
+
+        if self.mode == "idle":
+            if self.focus_zoom_active:
+                self._start_preview_process()
+            return
+
+        # Restart live preview cleanly with USB 3.0 UVC settle time
+        self.zoom_btn.configure(state="disabled")
+        self.mode = "transitioning"
+        self.user_requested_stop = True
+        self.gdi_renderer.stop_session()
+        cam_mode = self._get_selected_mode()
+        settle_sec = 0.9 if (cam_mode.fmt_kind == "pixel_format" and cam_mode.width >= 2560) else 0.45
+
+        def restart_worker() -> None:
+            self._terminate_ffmpeg_blocking()
+            time.sleep(settle_sec)
+
+            def relaunch() -> None:
+                self.zoom_btn.configure(state="normal")
+                if self.mode == "transitioning":
+                    self.mode = "idle"
+                    self._start_preview_process()
+
+            self.root.after(0, relaunch)
+
+        threading.Thread(target=restart_worker, daemon=True).start()
+
+    def _update_stop_btn_label(self) -> None:
+        cfg = AUDIO_FORMAT_PRESETS.get(self.audio_fmt_var.get(), AUDIO_FORMAT_PRESETS[DEFAULT_AUDIO_FORMAT])
+        ext_tag = cfg["ext"].lstrip(".").upper()
+        self.stop_btn.configure(text=f"■ STOP & SAVE {ext_tag}")
+
+    def _on_microphone_changed(self) -> None:
+        self._save_config()
+        self._start_audio_monitor_async()
+
+    def _on_mono_source_changed(self) -> None:
+        self._save_config()
+        if self.audio_engine is not None:
+            msrc = MONO_SOURCE_OPTIONS.get(self.mono_src_var.get(), "auto")
+            self.audio_engine.set_mono_source(msrc)
+
+    def _clear_audio_clip_latch(self) -> None:
+        if self.audio_engine is not None:
+            self.audio_engine.clear_clip_latch()
+
+    def _open_windows_mic_settings(self) -> None:
+        if sys.platform == "win32":
+            try:
+                subprocess.Popen(["control.exe", "mmsys.cpl,,1"], creationflags=CREATE_NO_WINDOW)
+            except Exception:
+                pass
+
+    def _start_audio_monitor_async(self) -> None:
+        if self.audio_engine is None:
+            self.audio_info_var.set("WASAPI unavailable — DirectShow 48 kHz lossless mono fallback active")
+            return
+        if self.mode in ("recording", "countdown"):
+            return
+        mic = self.audio_var.get().strip()
+        msrc = MONO_SOURCE_OPTIONS.get(self.mono_src_var.get(), "auto")
+        if not mic or mic == "None (Video Only)":
+            threading.Thread(target=self.audio_engine.stop_monitoring, daemon=True).start()
+            self.audio_info_var.set("Audio disabled (Video Only)")
+            return
+        self.audio_info_var.set(f"Opening WASAPI RAW mono monitor for '{mic}'...")
+
+        def worker() -> None:
+            self.audio_engine.start_monitoring(mic, msrc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _audio_meter_tick(self) -> None:
+        """Repaint live studio dBFS Peak/RMS bar meter and hardware telemetry (~25 fps)."""
+        try:
+            self._render_audio_meter()
+        except Exception:
+            pass
+        self.root.after(40, self._audio_meter_tick)
+
+    def _render_audio_meter(self) -> None:
+        mic = self.audio_var.get().strip()
+        if not mic or mic == "None (Video Only)":
+            self.audio_info_var.set("Audio disabled (Video Only)")
+            self.clip_badge.configure(text=" OFF ", bg="#1f2937", fg="#9ca3af")
+            self.meter_canvas.delete("all")
+            return
+
+        if self.audio_engine is None:
+            self.audio_info_var.set("DirectShow Lossless Mono fallback (WASAPI unavailable)")
+            self.clip_badge.configure(text=" DSHOW ", bg="#1e3a5f", fg="#93c5fd")
+            return
+
+        snap = self.audio_engine.get_meter_snapshot()
+        if not snap.active:
+            if snap.error_msg:
+                self.audio_info_var.set(f"WASAPI fallback ({snap.error_msg}) — DirectShow lossless mono will be used")
+                self.clip_badge.configure(text=" FALLBACK ", bg="#78350f", fg="#fde68a")
+            return
+
+        # Telemetry line (always updated even while minimized/offscreen)
+        raw_tag = "WASAPI RAW" if snap.is_raw_mode else "WASAPI"
+        sr_khz = f"{snap.sample_rate / 1000.0:.1f}".rstrip("0").rstrip(".")
+        ch_tag = "Native Mono" if snap.hw_channels == 1 else f"{snap.hw_channels}ch→Mono"
+        gain_pct = int(round(snap.gain_scalar * 100.0))
+        pk_str = f"{snap.peak_dbfs:5.1f}" if snap.peak_dbfs > -99.0 else " -inf"
+        rms_str = f"{snap.rms_dbfs:5.1f}" if snap.rms_dbfs > -99.0 else " -inf"
+        rec_tag = "● REC  " if snap.recording else ""
+        glitch_str = f"  |  ⚠ {snap.glitch_count} dropout(s)" if snap.glitch_count > 0 else ""
+
+        self.audio_info_var.set(
+            f"{rec_tag}{raw_tag} · {sr_khz} kHz · {snap.hw_valid_bits}-bit ADC · {ch_tag} · "
+            f"Gain {gain_pct}% ({snap.gain_db:+.1f} dB)  |  Peak: {pk_str} dBFS  |  RMS: {rms_str} dBFS{glitch_str}"
+        )
+
+        # Status badge (Mute / Clip / Silence / OK)
+        if snap.is_muted:
+            self.clip_badge.configure(text=" MUTED! ", bg="#c2410c", fg="#fff7ed")
+        elif snap.clip_latched:
+            self.clip_badge.configure(text=f" CLIP ({snap.clipped_samples}) ", bg="#dc2626", fg="#ffffff")
+        elif snap.silence_seconds >= 3.0:
+            self.clip_badge.configure(text=" NO SIGNAL ", bg="#78350f", fg="#fde68a")
+        else:
+            self.clip_badge.configure(text=" OK · MONO ", bg="#14532d", fg="#86efac")
+
+        c = self.meter_canvas
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 20 or h < 6:
+            return
+        c.delete("all")
+
+        min_db = -60.0
+        max_db = 0.0
+
+        def db_to_x(db_val: float) -> int:
+            frac = (max(min_db, min(max_db, db_val)) - min_db) / (max_db - min_db)
+            return int(round(frac * w))
+
+        # Background zone bands (subtle dark reference zones)
+        x_y = db_to_x(-12.0)
+        x_r = db_to_x(-3.0)
+        c.create_rectangle(0, 0, x_y, h, fill="#0b1510", outline="")
+        c.create_rectangle(x_y, 0, x_r, h, fill="#19160a", outline="")
+        c.create_rectangle(x_r, 0, w, h, fill="#1c0b0d", outline="")
+
+        # Draw Peak bar (full height inner strip) + RMS core overlay in broadcast color zones
+        def draw_zoned_bar(level_db: float, y0: int, y1: int, green: str, yellow: str, red: str) -> None:
+            x_end = db_to_x(level_db)
+            if x_end <= 0:
+                return
+            g_end = min(x_end, x_y)
+            if g_end > 0:
+                c.create_rectangle(0, y0, g_end, y1, fill=green, outline="")
+            if x_end > x_y:
+                y_end = min(x_end, x_r)
+                c.create_rectangle(x_y, y0, y_end, y1, fill=yellow, outline="")
+            if x_end > x_r:
+                c.create_rectangle(x_r, y0, x_end, y1, fill=red, outline="")
+
+        draw_zoned_bar(snap.peak_dbfs, 2, h - 2, "#22c55e", "#eab308", "#ef4444")
+        draw_zoned_bar(snap.rms_dbfs, 5, h - 5, "#15803d", "#ca8a04", "#b91c1c")
+
+        # Peak hold line
+        if snap.peak_hold_dbfs > min_db + 0.5:
+            xh = db_to_x(snap.peak_hold_dbfs)
+            hold_col = "#fca5a5" if snap.peak_hold_dbfs >= -3.0 else "#f8fafc"
+            c.create_rectangle(max(0, xh - 1), 1, min(w, xh + 1), h - 1, fill=hold_col, outline="")
+
+        # Subtle dBFS scale tick marks
+        for tick_db in (-48, -36, -24, -18, -12, -6, -3):
+            xt = db_to_x(float(tick_db))
+            c.create_line(xt, 0, xt, h, fill="#1f2430")
+            if w >= 520:
+                c.create_text(xt + 2, h - 2, text=str(tick_db), anchor="sw", fill="#64748b", font=("Consolas", 7))
 
     def _apply_scanned_modes(self, modes: list[CameraMode], raw_report: str) -> None:
         if raw_report:
@@ -1288,10 +2179,20 @@ class Simple4KRecorderApp:
 
         def worker() -> None:
             modes, raw_report = self._query_camera_modes_sync(cam, self.alt_device_map)
+            usb_info = (
+                probe_usb_speed_from_alt_name(self.alt_device_map.get(cam, ""))
+                if HAS_UVC
+                else None
+            )
+            focus_state = get_camera_focus(cam) if HAS_UVC else None
+
             def done() -> None:
                 self._apply_scanned_modes(modes, raw_report)
+                self._apply_usb_speed_badge(usb_info)
+                self._apply_focus_state(focus_state, restore_saved_manual=False)
                 count_msg = f"Found {len(modes)} hardware modes" if modes else "Using standard 4K UVC presets"
                 self.status_var.set(f"{count_msg} for '{cam}' — Top mode: {self.mode_var.get()}")
+
             self.root.after(0, done)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1305,19 +2206,21 @@ class Simple4KRecorderApp:
             return
 
         was_previewing = (self.mode == "preview")
-        if was_previewing:
-            self.user_requested_stop = True
-            self._terminate_ffmpeg_blocking()
-            time.sleep(0.3)
-
         cam = self.video_var.get().strip()
         cam_mode = self._get_selected_mode()
         self.status_var.set(
             f"Opening Windows UVC dialog for '{cam}' — uncheck Low-Light/Auto Exposure & set Exposure <= -6 (1/64s) for 60fps..."
         )
         self.uvc_btn.configure(state="disabled")
+        if was_previewing:
+            self.mode = "transitioning"
+            self.user_requested_stop = True
+            self.gdi_renderer.stop_session()
 
         def worker() -> None:
+            if was_previewing:
+                self._terminate_ffmpeg_blocking()
+                time.sleep(0.8)
             cmd = [
                 self.ffmpeg_bin,
                 "-hide_banner",
@@ -1345,9 +2248,13 @@ class Simple4KRecorderApp:
                 )
             except Exception:
                 pass
+            new_focus = get_camera_focus(cam) if HAS_UVC else None
 
             def after_dialog() -> None:
                 self.uvc_btn.configure(state="normal")
+                if self.mode == "transitioning":
+                    self.mode = "idle"
+                self._apply_focus_state(new_focus, restore_saved_manual=False)
                 self.status_var.set("Camera UVC Exposure settings applied.")
                 if was_previewing and self.mode == "idle":
                     self._toggle_preview()
@@ -1357,8 +2264,17 @@ class Simple4KRecorderApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _populate_device_combos(self, videos: list[str], audios: list[str]) -> None:
+        merged_audios = list(audios)
+        if HAS_WASAPI:
+            try:
+                for wdev in list_wasapi_capture_devices():
+                    if wdev.friendly_name and wdev.friendly_name not in merged_audios:
+                        merged_audios.append(wdev.friendly_name)
+            except Exception:
+                pass
+
         self.video_cb["values"] = videos
-        audio_opts = audios + ["None (Video Only)"]
+        audio_opts = merged_audios + ["None (Video Only)"]
         self.audio_cb["values"] = audio_opts
 
         if self.video_var.get() not in videos:
@@ -1367,7 +2283,7 @@ class Simple4KRecorderApp:
 
         if self.audio_var.get() not in audio_opts:
             rode = next(
-                (a for a in audios if "rode" in a.lower() or "røde" in a.lower() or "nt1" in a.lower() or "nt-" in a.lower()),
+                (a for a in merged_audios if "rode" in a.lower() or "røde" in a.lower() or "nt1" in a.lower() or "nt-" in a.lower()),
                 None,
             )
             self.audio_var.set(rode or (audio_opts[0] if audio_opts else "None (Video Only)"))
@@ -1379,6 +2295,7 @@ class Simple4KRecorderApp:
         videos, audios, alt_map = self._query_dshow_devices()
         self.alt_device_map = alt_map
         self._populate_device_combos(videos, audios)
+        self._start_audio_monitor_async()
         self._probe_selected_camera_async()
 
     def _show_raw_modes_dialog(self) -> None:
@@ -1416,6 +2333,7 @@ class Simple4KRecorderApp:
         )
         if path:
             self.ffmpeg_bin = path
+            self.ffprobe_bin = find_ffprobe(path)
             self._save_config()
             self._initialize_backends()
 
@@ -1445,7 +2363,9 @@ class Simple4KRecorderApp:
             return
         if not self._validate_ready():
             return
+        self._start_preview_process()
 
+    def _start_preview_process(self) -> None:
         self._save_config()
         cam_mode = self._get_selected_mode()
         cam = self.video_var.get().strip()
@@ -1457,6 +2377,7 @@ class Simple4KRecorderApp:
             alt_map=self.alt_device_map,
             low_latency_preview_only=True,
         )
+        vf_str = build_preview_video_filter(cam_mode, self.focus_zoom_active)
 
         cmds: list[tuple[str, list[str]]] = []
         for desc, in_args, _is_dual in raw_chain:
@@ -1467,7 +2388,7 @@ class Simple4KRecorderApp:
                 "-loglevel", "warning",
                 "-stats",
                 *in_args,
-                "-vf", f"scale={PREVIEW_W}:{PREVIEW_H}:flags=fast_bilinear,format=bgr0",
+                "-vf", vf_str,
                 "-fps_mode:v", "passthrough",
                 "-flush_packets", "1",
                 "-f", "rawvideo",
@@ -1484,25 +2405,60 @@ class Simple4KRecorderApp:
         if not self._validate_ready():
             return
 
+        mic = self.audio_var.get().strip()
+        has_audio = mic not in ("", "None (Video Only)")
+        if has_audio and self.audio_engine is not None:
+            snap = self.audio_engine.get_meter_snapshot()
+            if snap.active and snap.is_muted:
+                proceed = messagebox.askyesno(
+                    "Microphone Muted in Windows",
+                    f"Windows reports that '{mic}' is currently MUTED.\n\n"
+                    f"Click No to cancel and unmute it (via 'Mic Gain...'),\n"
+                    f"or Yes to record anyway.",
+                )
+                if not proceed:
+                    return
+
         self._save_config()
 
-        if self.mode == "preview":
-            self.user_requested_stop = True
-            self.gdi_renderer.stop_session()
-            self._terminate_ffmpeg_blocking()
-            time.sleep(0.3)
+        if self.focus_zoom_active:
+            self.focus_zoom_active = False
+            self._update_zoom_button_ui()
 
         countdown_str = self.countdown_var.get()
         m = re.match(r"(\d+)s", countdown_str)
         countdown_sec = int(m.group(1)) if (m and test_duration_sec is None) else 0
 
-        if countdown_sec > 0:
-            self.mode = "countdown"
-            self.countdown_cancel = False
+        def proceed_after_preview_closed() -> None:
+            if countdown_sec > 0:
+                self.mode = "countdown"
+                self.countdown_cancel = False
+                self._set_buttons_for_active(True)
+                self._tick_countdown(countdown_sec, test_duration_sec)
+            else:
+                self._start_recording_process(test_duration_sec)
+
+        if self.mode == "preview":
+            # Non-blocking USB 3.0 UVC handoff: cleanly close preview & let the
+            # xHCI SuperSpeed endpoint settle before reopening at 4K NV12 (300 MB/s).
+            self.mode = "transitioning"
+            self.user_requested_stop = True
+            self.gdi_renderer.stop_session()
             self._set_buttons_for_active(True)
-            self._tick_countdown(countdown_sec, test_duration_sec)
+            self.stop_btn.configure(state="disabled")
+            cam_mode = self._get_selected_mode()
+            settle_sec = 1.2 if (cam_mode.fmt_kind == "pixel_format" and cam_mode.width >= 2560) else 0.7
+            self._show_overlay_message("Handing off USB 3.0 camera to recorder...", fg="#93c5fd")
+            self.status_var.set("Closing preview & letting USB 3.0 UVC endpoint settle...")
+
+            def handoff_worker() -> None:
+                self._terminate_ffmpeg_blocking()
+                time.sleep(settle_sec)
+                self.root.after(0, proceed_after_preview_closed)
+
+            threading.Thread(target=handoff_worker, daemon=True).start()
         else:
-            self._start_recording_process(test_duration_sec)
+            proceed_after_preview_closed()
 
     def _tick_countdown(self, remaining: int, test_duration_sec: int | None) -> None:
         if self.countdown_cancel or self.mode != "countdown":
@@ -1520,40 +2476,88 @@ class Simple4KRecorderApp:
         self.status_var.set(f"Recording starts in {remaining}s... (Click STOP to cancel)")
         self.root.after(1000, lambda: self._tick_countdown(remaining - 1, test_duration_sec))
 
+    def _abort_wasapi_temp_recording(self) -> None:
+        """Stop any in-progress WASAPI capture and remove its temp raw WAV file."""
+        if self.active_using_wasapi and self.audio_engine is not None:
+            try:
+                take = self.audio_engine.stop_recording()
+                if take and take.raw_wav_path.is_file():
+                    take.raw_wav_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if self.active_raw_wav_path and self.active_raw_wav_path.is_file():
+            try:
+                self.active_raw_wav_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        self.active_using_wasapi = False
+
     def _start_recording_process(self, test_duration_sec: int | None) -> None:
         out_dir = Path(self.outdir_var.get())
         out_dir.mkdir(parents=True, exist_ok=True)
 
+        audio_fmt_cfg = AUDIO_FORMAT_PRESETS.get(
+            self.audio_fmt_var.get(), AUDIO_FORMAT_PRESETS[DEFAULT_AUDIO_FORMAT]
+        )
+        mono_src_key = MONO_SOURCE_OPTIONS.get(self.mono_src_var.get(), "auto")
+        save_master_wav = bool(self.save_wav_var.get()) and (test_duration_sec is None)
+
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         prefix = "SyncTest" if test_duration_sec else "Rec4K"
-        self.active_mkv_path = out_dir / f"{prefix}_{stamp}.mkv"
-        self.active_mp4_path = out_dir / f"{prefix}_{stamp}.mp4"
+        out_ext = audio_fmt_cfg["ext"]
+
+        self.active_audio_preset = audio_fmt_cfg
+        self.active_save_master_wav = save_master_wav
+        self.active_mkv_path = out_dir / f"{prefix}_{stamp}.video.mkv"
+        self.active_raw_wav_path = out_dir / f"{prefix}_{stamp}.raw_audio.wav"
+        self.active_synced_wav_path = out_dir / f"{prefix}_{stamp}.synced_audio.wav"
+        self.active_master_wav_path = (out_dir / f"{prefix}_{stamp}.wav") if save_master_wav else None
+        self.active_final_path = out_dir / f"{prefix}_{stamp}{out_ext}"
+        self.active_video_start_utc = None
+        self._parsing_input0 = False
         self.auto_stop_after_sec = test_duration_sec
         self.open_after_remux = bool(test_duration_sec)
 
         cam_mode = self._get_selected_mode()
         codec_key = self.encoders_map.get(self.enc_var.get(), "libx264")
         preset_cfg = QUALITY_PRESETS[self.qual_var.get()]
-        enc_flags = build_video_encoder_flags(codec_key, preset_cfg, cam_mode.nominal_fps)
+        in_pix = cam_mode.fmt_val if cam_mode.fmt_kind == "pixel_format" else ""
+        enc_flags = build_video_encoder_flags(codec_key, preset_cfg, cam_mode.nominal_fps, input_pix_fmt=in_pix)
 
         try:
             delay_ms = int(self.delay_var.get())
         except Exception:
             delay_ms = 0
+        self.active_audio_delay_ms = delay_ms
 
         cam = self.video_var.get().strip()
         mic = self.audio_var.get().strip()
         has_audio = mic not in ("", "None (Video Only)")
+        self.active_has_audio = has_audio
         want_preview = bool(self.live_prev_var.get())
         pad_cfr = bool(self.cfr_pad_var.get())
+
+        # Prefer native Win32 WASAPI RAW lossless mono capture (24-bit/32f, native rate, zero APOs)
+        use_wasapi = False
+        if has_audio and self.audio_engine is not None:
+            self.audio_engine.set_mono_source(mono_src_key)
+            if not self.audio_engine.is_monitoring_device(mic):
+                self.audio_engine.start_monitoring(mic, mono_src_key)
+            if self.audio_engine.is_monitoring_device(mic):
+                use_wasapi = self.audio_engine.start_recording(
+                    self.active_raw_wav_path,
+                    is_float=bool(audio_fmt_cfg["is_float"]),
+                )
+        self.active_using_wasapi = use_wasapi
 
         raw_chain = build_dshow_attempt_chain(
             cam_mode,
             cam,
             mic,
-            include_audio=has_audio,
+            include_audio=(has_audio and not use_wasapi),
             alt_map=self.alt_device_map,
             low_latency_preview_only=False,
+            wallclock_video_only=use_wasapi,
         )
 
         cmds: list[tuple[str, list[str]]] = []
@@ -1563,25 +2567,20 @@ class Simple4KRecorderApp:
                 cmd += ["-t", str(test_duration_sec)]
 
             filters: list[str] = []
-            if want_preview:
-                filters.append(
-                    f"[0:v]split=2[v_rec][v_prev];"
-                    f"[v_prev]scale={PREVIEW_W}:{PREVIEW_H}:flags=fast_bilinear,format=bgr0[v_out]"
-                )
-                video_map = "[v_rec]"
-            else:
-                video_map = "0:v"
+            rec_vf, video_map = build_recording_video_filter(cam_mode, want_preview)
+            filters.append(rec_vf)
 
-            if has_audio:
+            dshow_audio = has_audio and not use_wasapi
+            if dshow_audio:
                 audio_in_ref = "1:a" if is_dual else "0:a"
-                af_chain = build_audio_filter(delay_ms)
+                af_chain = build_audio_filter(delay_ms, mono_src_key)
                 filters.append(f"[{audio_in_ref}]{af_chain}[a_out]")
 
             if filters:
                 cmd += ["-filter_complex", ";".join(filters)]
 
             cmd += ["-map", video_map]
-            if has_audio:
+            if dshow_audio:
                 cmd += ["-map", "[a_out]"]
 
             cmd += [*enc_flags]
@@ -1590,8 +2589,12 @@ class Simple4KRecorderApp:
             else:
                 cmd += ["-fps_mode:v", "vfr"]
 
-            if has_audio:
-                cmd += ["-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2"]
+            if dshow_audio:
+                # Lossless single-channel mono fallback (never lossy AAC, never stereo)
+                ds_codec = audio_fmt_cfg["dshow_codec"]
+                cmd += ["-c:a", ds_codec, "-ac", "1"]
+                if ds_codec == "flac":
+                    cmd += ["-compression_level", "5"]
 
             cmd.append(str(self.active_mkv_path))
 
@@ -1631,6 +2634,8 @@ class Simple4KRecorderApp:
         expect_pipe = self.pending_expect_pipe
 
         self.stderr_tail.clear()
+        self.active_video_start_utc = None
+        self._parsing_input0 = False
         self.mode = target_mode
         self._set_buttons_for_active(target_mode == "recording")
         if target_mode == "preview":
@@ -1659,6 +2664,7 @@ class Simple4KRecorderApp:
                 creationflags=CREATE_NO_WINDOW,
             )
         except Exception as exc:
+            self._abort_wasapi_temp_recording()
             self.mode = "idle"
             self._set_buttons_for_active(False)
             self._show_overlay_message("Preview Idle — Click 'Toggle Preview' or 'Start Recording'")
@@ -1736,6 +2742,22 @@ class Simple4KRecorderApp:
                     clean = line.strip()
                     if not clean:
                         continue
+                    # Capture exact UTC epoch start time of Input #0 (dshow video)
+                    if launched_mode == "recording":
+                        if clean.startswith("Input #0,"):
+                            self._parsing_input0 = True
+                        elif clean.startswith("Input #") or clean.startswith("Output #"):
+                            self._parsing_input0 = False
+                        elif self._parsing_input0 and self.active_video_start_utc is None and "start:" in clean:
+                            m_st = re.search(r"start:\s*([\d.]+)", clean)
+                            if m_st:
+                                try:
+                                    ts_val = float(m_st.group(1))
+                                    if ts_val > 1_500_000_000.0:
+                                        self.active_video_start_utc = ts_val
+                                except Exception:
+                                    pass
+
                     if "frame=" in clean and "fps=" in clean:
                         if self.mode in ("recording", "preview"):
                             self.root.after(0, lambda ln=clean: self._update_live_telemetry(ln))
@@ -1768,9 +2790,13 @@ class Simple4KRecorderApp:
         hint = self._format_sensor_fps_hint(fps_num, cam_mode.nominal_fps, elapsed)
 
         if self.mode == "preview":
+            zoom_part = ""
+            if self.focus_zoom_active:
+                mag = cam_mode.width / float(min(PREVIEW_W, cam_mode.width))
+                zoom_part = f" | [1:1 PIXEL FOCUS ZOOM {mag:.1f}× — EYES]"
             self.status_var.set(
                 f"Live Preview — {cam_mode.resolution} ({cam_mode.fmt_val.upper()}) | "
-                f"Sensor: {fps_s}/{cam_mode.nominal_fps} fps | Viewfinder: {vf_str}{hint}"
+                f"Sensor: {fps_s}/{cam_mode.nominal_fps} fps | Viewfinder: {vf_str}{zoom_part}{hint}"
             )
             return
 
@@ -1780,8 +2806,14 @@ class Simple4KRecorderApp:
         br_s = br_m.group(1) if br_m else "--"
         delay_s = f"{self.delay_var.get():+d}ms"
         vf_part = f" | Viewfinder: {vf_str}" if self.live_prev_var.get() else ""
+        if self.active_using_wasapi:
+            aud_part = f" | WASAPI RAW {self.active_audio_preset['short']}"
+        elif self.active_has_audio:
+            aud_part = f" | DShow {self.active_audio_preset['short']}"
+        else:
+            aud_part = " | Video Only"
         self.status_var.set(
-            f"● REC {hh:02d}:{mm:02d}:{ss:02d} | {cam_mode.resolution} @ {fps_s} fps{vf_part} | {br_s} | Sync: {delay_s}{hint}"
+            f"● REC {hh:02d}:{mm:02d}:{ss:02d} | {cam_mode.resolution} @ {fps_s} fps{vf_part} | {br_s}{aud_part} | Sync: {delay_s}{hint}"
         )
 
     def _stop_active_process(self) -> None:
@@ -1811,7 +2843,7 @@ class Simple4KRecorderApp:
                 pass
 
     def _on_ffmpeg_exited(self, proc: subprocess.Popen, launched_mode: str, returncode: int) -> None:
-        if (self.ff_proc is not None and self.ff_proc is not proc) or self.mode == "countdown":
+        if (self.ff_proc is not None and self.ff_proc is not proc) or self.mode in ("countdown", "transitioning"):
             return
         if self.ff_proc is proc:
             self.ff_proc = None
@@ -1841,6 +2873,7 @@ class Simple4KRecorderApp:
         self._show_overlay_message("Preview Idle — Click 'Toggle Preview' or 'Start Recording'")
 
         if dshow_open_failed:
+            self._abort_wasapi_temp_recording()
             self.mode = "idle"
             self._set_buttons_for_active(False)
             self.status_var.set("Camera open failed across fallbacks — checking device lock...")
@@ -1849,19 +2882,45 @@ class Simple4KRecorderApp:
 
         if launched_mode == "recording" and self.active_mkv_path and self.active_mkv_path.is_file() and self.active_mkv_path.stat().st_size > 1024:
             self.mode = "remuxing"
-            self.status_var.set("Remuxing to YouTube FastStart MP4 (zero re-encoding)...")
-            mkv = self.active_mkv_path
-            mp4 = self.active_mp4_path
-            auto_open = self.open_after_remux
+            ext_upper = self.active_audio_preset["ext"].lstrip(".").upper()
+            self.status_var.set(
+                f"Aligning lossless mono audio & saving {ext_upper} (zero video re-encoding)..."
+            )
+            job = {
+                "mkv_path": self.active_mkv_path,
+                "final_path": self.active_final_path,
+                "synced_wav_path": self.active_synced_wav_path,
+                "master_wav_path": self.active_master_wav_path,
+                "using_wasapi": self.active_using_wasapi,
+                "has_audio": self.active_has_audio,
+                "audio_preset": dict(self.active_audio_preset),
+                "delay_ms": self.active_audio_delay_ms,
+                "save_master_wav": self.active_save_master_wav,
+                "video_start_utc": self.active_video_start_utc,
+                "proc_launch_ts": self.proc_launch_ts,
+                "auto_open": self.open_after_remux,
+            }
+            self.active_using_wasapi = False
             threading.Thread(
-                target=self._remux_mkv_to_mp4,
-                args=(mkv, mp4, auto_open),
+                target=self._remux_and_finalize,
+                args=(job,),
                 daemon=True,
             ).start()
         else:
+            self._abort_wasapi_temp_recording()
+            # Clean up empty/header-only stub if capture died before writing any video frames
+            if launched_mode == "recording" and self.active_mkv_path and self.active_mkv_path.is_file():
+                try:
+                    if self.active_mkv_path.stat().st_size <= 1024:
+                        self.active_mkv_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             self.mode = "idle"
             self._set_buttons_for_active(False)
-            self.status_var.set("Idle.")
+            if launched_mode == "recording" and not self.user_requested_stop:
+                self.status_var.set("Recording stopped unexpectedly (0 frames written — check USB 3.0 controller / Razer Synapse).")
+            else:
+                self.status_var.set("Idle.")
 
     def _diagnose_and_report_failure(self, err_blob: str) -> None:
         cam = self.video_var.get().strip()
@@ -1910,42 +2969,213 @@ class Simple4KRecorderApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _remux_mkv_to_mp4(self, mkv_path: Path, mp4_path: Path | None, auto_open: bool) -> None:
+    def _remux_and_finalize(self, job: dict) -> None:
+        mkv_path: Path = job["mkv_path"]
+        final_path: Path = job["final_path"]
+        synced_wav_path: Path = job["synced_wav_path"]
+        master_wav_path: Path | None = job["master_wav_path"]
+        using_wasapi: bool = job["using_wasapi"]
+        has_audio: bool = job["has_audio"]
+        audio_preset: dict = job["audio_preset"]
+        delay_ms: int = job["delay_ms"]
+        save_master_wav: bool = job["save_master_wav"]
+        video_start_utc: float | None = job["video_start_utc"]
+        proc_launch_ts: float = job["proc_launch_ts"]
+        auto_open: bool = job["auto_open"]
+
         success = False
-        if mp4_path and self.ffmpeg_bin:
-            try:
+        err_detail = ""
+        saved_wav_name = ""
+        take: WasapiTakeResult | None = None
+        drift_applied_ppm: float | None = None
+
+        try:
+            if using_wasapi and self.audio_engine is not None:
+                # Let WASAPI finish capturing the tail past the final flushed video frame
+                time.sleep(0.15)
+                take = self.audio_engine.stop_recording()
+
+            if using_wasapi and take is not None and take.raw_wav_path.is_file() and take.total_frames > 0:
+                vid_dur, vid_start = probe_video_timing(self.ffprobe_bin, mkv_path)
+                ref_video_utc = video_start_utc if video_start_utc is not None else (proc_launch_ts + 0.25)
+                audio_lead_sec = ref_video_utc - take.first_utc_sec
+                trim_sec = audio_lead_sec - vid_start - (delay_ms / 1000.0)
+                trim_samples = int(round(trim_sec * take.sample_rate))
+
+                # Keep full video duration (+50ms safety tail so final syllable is never clipped)
+                max_samples: int | None = None
+                if vid_dur > 0.0:
+                    max_samples = int(round((vid_dur + max(0.0, vid_start) + 0.05) * take.sample_rate))
+
+                align_mono_wav_bit_exact(
+                    take.raw_wav_path,
+                    synced_wav_path,
+                    trim_start_samples=trim_samples,
+                    max_output_samples=max_samples,
+                )
+
+                # Crystal clock-drift protection: adjust video timescale ONLY (audio stays 100% bit-exact!)
+                mux_cmd = [self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+                if (
+                    vid_dur >= 10.0
+                    and abs(take.drift_ms) >= 10.0
+                    and 0.995 <= take.clock_ratio <= 1.005
+                ):
+                    mux_cmd += ["-itsscale", f"{take.clock_ratio:.8f}"]
+                    drift_applied_ppm = (take.clock_ratio - 1.0) * 1e6
+
+                mux_cmd += [
+                    "-i", str(mkv_path),
+                    "-i", str(synced_wav_path),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                ]
+
+                target_codec = audio_preset["codec"]
+                if target_codec in ("pcm_s24le", "pcm_f32le"):
+                    # Exact bit-for-bit PCM copy straight from aligned mono WAV
+                    mux_cmd += ["-c:a", "copy"]
+                elif target_codec == "flac":
+                    mux_cmd += ["-c:a", "flac", "-compression_level", "5", "-ac", "1"]
+                elif target_codec == "alac":
+                    mux_cmd += ["-c:a", "alac", "-ac", "1"]
+                else:
+                    mux_cmd += ["-c:a", target_codec, "-ac", "1"]
+
+                if audio_preset.get("faststart"):
+                    mux_cmd += ["-video_track_timescale", "90000", "-movflags", "+faststart"]
+
+                mux_cmd.append(str(final_path))
+
                 res = subprocess.run(
-                    [
+                    mux_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=1800,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if res.returncode == 0 and final_path.is_file() and final_path.stat().st_size > 1024:
+                    success = True
+                    # Clean up raw temporary files ONLY after verified final mux
+                    mkv_path.unlink(missing_ok=True)
+                    take.raw_wav_path.unlink(missing_ok=True)
+                    if save_master_wav and master_wav_path is not None:
+                        try:
+                            synced_wav_path.replace(master_wav_path)
+                            saved_wav_name = master_wav_path.name
+                        except Exception:
+                            saved_wav_name = synced_wav_path.name
+                    else:
+                        synced_wav_path.unlink(missing_ok=True)
+                else:
+                    err_detail = (res.stderr or "").strip()
+            else:
+                # DirectShow lossless mono fallback OR Video-Only recording
+                if final_path.suffix.lower() == ".mkv":
+                    mkv_path.replace(final_path)
+                    success = final_path.is_file() and final_path.stat().st_size > 1024
+                else:
+                    mux_cmd = [
                         self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                         "-i", str(mkv_path),
                         "-c", "copy",
-                        "-video_track_timescale", "90000",
-                        "-movflags", "+faststart",
-                        str(mp4_path),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=120,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-                if res.returncode == 0 and mp4_path.is_file() and mp4_path.stat().st_size > 1024:
-                    success = True
-                    try:
-                        mkv_path.unlink()
-                    except Exception:
-                        pass
-            except Exception:
-                success = False
+                    ]
+                    if audio_preset.get("faststart"):
+                        mux_cmd += ["-video_track_timescale", "90000", "-movflags", "+faststart"]
+                    mux_cmd.append(str(final_path))
+                    res = subprocess.run(
+                        mux_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=1800,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    if res.returncode == 0 and final_path.is_file() and final_path.stat().st_size > 1024:
+                        success = True
+                        mkv_path.unlink(missing_ok=True)
+                    else:
+                        err_detail = (res.stderr or "").strip()
 
-        final_file = mp4_path if (success and mp4_path) else mkv_path
+                # Optional Master .WAV extraction on DirectShow fallback
+                if success and has_audio and save_master_wav and master_wav_path is not None:
+                    wav_codec = "pcm_f32le" if audio_preset.get("is_float") else "pcm_s24le"
+                    wres = subprocess.run(
+                        [
+                            self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(final_path),
+                            "-vn", "-c:a", wav_codec, "-ac", "1",
+                            str(master_wav_path),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=600,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    if wres.returncode == 0 and master_wav_path.is_file():
+                        saved_wav_name = master_wav_path.name
+        except Exception as exc:
+            success = False
+            err_detail = str(exc)
+
+        final_file = final_path if (success and final_path.is_file()) else mkv_path
         size_mb = final_file.stat().st_size / (1024 * 1024) if final_file.is_file() else 0.0
+
+        # Build verified audio telemetry status line
+        warnings: list[str] = []
+        audio_summary = ""
+        if take is not None:
+            sr_khz = f"{take.sample_rate / 1000.0:.1f}".rstrip("0").rstrip(".")
+            raw_lbl = "WASAPI RAW" if take.is_raw_mode else "WASAPI"
+            bits_lbl = "32-bit Float" if take.is_float else f"{take.bit_depth}-bit"
+            pk_lbl = f"{take.peak_dbfs:.1f} dBFS" if take.peak_dbfs > -99.0 else "-inf dBFS"
+            audio_summary = f" | {raw_lbl} {sr_khz}kHz {bits_lbl} Mono | Peak {pk_lbl}"
+            if drift_applied_ppm is not None:
+                audio_summary += f" | Drift locked ({drift_applied_ppm:+.0f} ppm)"
+            if take.clipped_samples > 0:
+                warnings.append(f"⚠ CLIPPED ({take.clipped_samples} samples)")
+            if take.glitch_count > 0:
+                warnings.append(f"⚠ {take.glitch_count} audio dropout(s)")
+            if not warnings:
+                audio_summary += " | 0 clips · 0 dropouts"
+            else:
+                audio_summary += " | " + " · ".join(warnings)
+        elif has_audio:
+            audio_summary = f" | {audio_preset['short']}"
+
+        wav_note = f" + {saved_wav_name}" if saved_wav_name else ""
 
         def finish_ui() -> None:
             self.mode = "idle"
             self._set_buttons_for_active(False)
-            self.status_var.set(f"Saved: {final_file.name} ({size_mb:.1f} MB) — YouTube FastStart Ready")
-            if auto_open and final_file.is_file() and sys.platform == "win32":
-                os.startfile(str(final_file))
+            if success:
+                self.status_var.set(
+                    f"Saved: {final_file.name} ({size_mb:.1f} MB){wav_note}{audio_summary}"
+                )
+                if warnings:
+                    messagebox.showwarning(
+                        "Audio Quality Alert",
+                        f"Recording saved to:\n{final_file}\n\n"
+                        f"Audio telemetry flagged:\n • " + "\n • ".join(warnings) + "\n\n"
+                        f"Check microphone gain ('Mic Gain...') or USB port stability before your next take.",
+                    )
+                if auto_open and final_file.is_file() and sys.platform == "win32":
+                    os.startfile(str(final_file))
+            else:
+                self.status_var.set(
+                    f"Remux failed — raw files preserved safely in {final_file.parent}"
+                )
+                messagebox.showerror(
+                    "Remux Failed (Raw Files Preserved)",
+                    f"Could not finalize {final_path.name}, so your raw video/audio files were NOT deleted.\n\n"
+                    f"Details:\n{err_detail or 'Unknown FFmpeg error'}",
+                )
 
         self.root.after(0, finish_ui)
 
@@ -1956,6 +3186,10 @@ class Simple4KRecorderApp:
             self.preview_btn.configure(state="disabled")
             self.refresh_btn.configure(state="disabled")
             self.uvc_btn.configure(state="disabled")
+            self.zoom_btn.configure(state="disabled")
+            self.audio_cb.configure(state="disabled")
+            self.audio_fmt_cb.configure(state="disabled")
+            self.mono_src_cb.configure(state="disabled")
             self.stop_btn.configure(state="normal")
         else:
             self.rec_btn.configure(state="normal")
@@ -1963,6 +3197,10 @@ class Simple4KRecorderApp:
             self.preview_btn.configure(state="normal")
             self.refresh_btn.configure(state="normal")
             self.uvc_btn.configure(state="normal")
+            self.zoom_btn.configure(state="normal")
+            self.audio_cb.configure(state="readonly")
+            self.audio_fmt_cb.configure(state="readonly")
+            self.mono_src_cb.configure(state="readonly")
             self.stop_btn.configure(state="disabled")
 
     def _validate_ready(self) -> bool:
@@ -1983,6 +3221,11 @@ class Simple4KRecorderApp:
         self.gdi_renderer.shutdown()
         if self.ff_proc is not None and self.ff_proc.poll() is None:
             self._terminate_ffmpeg_blocking()
+        if self.audio_engine is not None:
+            try:
+                self.audio_engine.stop_monitoring()
+            except Exception:
+                pass
         if self._winmm_timer_active and sys.platform == "win32":
             try:
                 ctypes.windll.winmm.timeEndPeriod(1)
@@ -2000,7 +3243,7 @@ if __name__ == "__main__":
     root = tk.Tk()
     app = Simple4KRecorderApp(root)
     root.update_idletasks()
-    req_w = max(1000, root.winfo_reqwidth() + 20)
-    req_h = max(845, root.winfo_reqheight() + 20)
+    req_w = max(980, root.winfo_reqwidth() + 20)
+    req_h = max(850, root.winfo_reqheight() + 20)
     root.geometry(f"{req_w}x{req_h}")
     root.mainloop()
