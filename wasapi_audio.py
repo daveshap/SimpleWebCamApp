@@ -230,6 +230,27 @@ class WasapiDeviceInfo:
     is_muted: bool
 
 
+VIRTUAL_AUDIO_KEYWORDS = (
+    "nvidia broadcast",
+    "rtx voice",
+    "voicemeeter",
+    "vb-audio",
+    "cable output",
+    "virtual",
+    "krisp",
+    "steelseries sonar",
+    "wave link",
+    "wavelink",
+    "elgato wave",
+)
+
+
+def is_virtual_audio_device(device_name: str) -> bool:
+    """Detect software/GPU virtual audio drivers (e.g. NVIDIA Broadcast NVRTXVAD)."""
+    low = (device_name or "").strip().lower()
+    return any(k in low for k in VIRTUAL_AUDIO_KEYWORDS)
+
+
 @dataclass
 class AudioMeterSnapshot:
     active: bool = False
@@ -239,6 +260,7 @@ class AudioMeterSnapshot:
     hw_channels: int = 1
     hw_valid_bits: int = 24
     is_raw_mode: bool = False
+    is_virtual_device: bool = False
     peak_dbfs: float = -120.0
     peak_hold_dbfs: float = -120.0
     rms_dbfs: float = -120.0
@@ -262,6 +284,7 @@ class WasapiTakeResult:
     hw_channels: int
     hw_valid_bits: int
     is_raw_mode: bool
+    is_virtual_device: bool
     total_frames: int
     first_utc_sec: float
     last_utc_sec: float
@@ -869,6 +892,7 @@ class WasapiAudioEngine:
         self._rec_hw_channels = 1
         self._rec_hw_valid_bits = 24
         self._rec_is_raw = False
+        self._rec_is_virtual = False
         self._rec_mono_source = "auto"
 
     def set_mono_source(self, mono_source: str) -> None:
@@ -891,6 +915,7 @@ class WasapiAudioEngine:
                 hw_channels=s.hw_channels,
                 hw_valid_bits=s.hw_valid_bits,
                 is_raw_mode=s.is_raw_mode,
+                is_virtual_device=s.is_virtual_device,
                 peak_dbfs=s.peak_dbfs,
                 peak_hold_dbfs=s.peak_hold_dbfs,
                 rms_dbfs=s.rms_dbfs,
@@ -990,6 +1015,7 @@ class WasapiAudioEngine:
             self._rec_hw_channels = snap.hw_channels
             self._rec_hw_valid_bits = snap.hw_valid_bits
             self._rec_is_raw = snap.is_raw_mode
+            self._rec_is_virtual = snap.is_virtual_device
             self._rec_mono_source = self._mono_source
             self._rec_active = True
 
@@ -1027,6 +1053,7 @@ class WasapiAudioEngine:
             hw_ch = self._rec_hw_channels
             hw_valid = self._rec_hw_valid_bits
             is_raw = self._rec_is_raw
+            is_virtual = self._rec_is_virtual
             mono_src = self._rec_mono_source
 
         writer.close()
@@ -1034,15 +1061,19 @@ class WasapiAudioEngine:
             self._snapshot.recording = False
 
         # Compute crystal clock ratio, last_utc, & drift over the take
+        # (For virtual software drivers like NVIDIA Broadcast, skip QPC skew because
+        # NVRTXVAD timestamps jitter on GPU blocks and share the PC's system clock.)
         clock_ratio = 1.0
         drift_ms = 0.0
-        if last_qpc > first_qpc and frames_before_last > 0 and sr > 0:
+        if (not is_virtual) and last_qpc > first_qpc and frames_before_last > 0 and sr > 0:
             span_qpc_sec = (last_qpc - first_qpc) / 1e7
             last_utc = first_utc + span_qpc_sec
             span_audio_sec = frames_before_last / float(sr)
             if span_qpc_sec > 0.2:
                 clock_ratio = span_audio_sec / span_qpc_sec
                 drift_ms = (span_audio_sec - span_qpc_sec) * 1000.0
+        elif sr > 0:
+            last_utc = first_utc + (total_frames / float(sr))
 
         peak_dbfs = 20.0 * math.log10(peak_lin) if peak_lin > 1e-9 else -120.0
         rms_lin = math.sqrt(sum_sq / total_frames) if total_frames > 0 else 0.0
@@ -1057,6 +1088,7 @@ class WasapiAudioEngine:
             hw_channels=hw_ch,
             hw_valid_bits=hw_valid,
             is_raw_mode=is_raw,
+            is_virtual_device=is_virtual,
             total_frames=total_frames,
             first_utc_sec=first_utc,
             last_utc_sec=last_utc,
@@ -1198,8 +1230,14 @@ class WasapiAudioEngine:
                 self._set_error(f"IAudioClient Activate failed (0x{hr & 0xFFFFFFFF:08X})")
                 return
 
+            # Software virtual mics (NVIDIA Broadcast NVRTXVAD, VoiceMeeter, VB-Cable)
+            # pop/click in OBS & Audacity due to RAW mode conflicts, missed EVENTCALLBACK
+            # wakeups on GPU Tensor bursts, tiny buffers, and jittery virtual QPC/devPos.
+            # Use Chrome/Riverside-style resilient Timer-Driven Shared Mode with a 500 ms
+            # buffer and continuous packet draining for virtual audio devices!
+            is_virtual = is_virtual_audio_device(target_name)
             is_raw_mode = False
-            if is_ac2:
+            if is_ac2 and not is_virtual:
                 try:
                     set_props = _com_vtable_fn(
                         ac_ptr, 16, ctypes.c_long, ctypes.POINTER(AudioClientProperties)
@@ -1226,8 +1264,10 @@ class WasapiAudioEngine:
             try:
                 mix_rate, mix_ch, mix_bits, _, mix_is_float = _parse_waveformat(mix_p.value)
 
-                # Event-driven 200 ms shared buffer
-                h_event = _kernel32.CreateEventW(None, False, False, None)
+                # Virtual drivers (NVIDIA Broadcast): 500 ms timer-driven shared buffer (NO EVENTCALLBACK)
+                # Physical hardware ADCs (RODE NT1): 200 ms event-driven RAW shared buffer
+                buf_hns = 5_000_000 if is_virtual else 2_000_000
+                h_event = None if is_virtual else _kernel32.CreateEventW(None, False, False, None)
                 init_fn = _com_vtable_fn(
                     ac_ptr,
                     3,
@@ -1244,13 +1284,13 @@ class WasapiAudioEngine:
                     ac_ptr,
                     AUDCLNT_SHAREMODE_SHARED,
                     stream_flags,
-                    2_000_000,  # 200 ms buffer (100 ns units)
+                    buf_hns,
                     0,
                     mix_p.value,
                     None,
                 )
                 if hr != 0 and is_raw_mode:
-                    # Retry without RAW if a virtual driver rejects RAW on Initialize
+                    # Retry without RAW if a driver rejects RAW on Initialize
                     is_raw_mode = False
                     set_props = _com_vtable_fn(
                         ac_ptr, 16, ctypes.c_long, ctypes.POINTER(AudioClientProperties)
@@ -1259,7 +1299,7 @@ class WasapiAudioEngine:
                         cbSize=ctypes.sizeof(AudioClientProperties), bIsOffload=0, eCategory=0, Options=0
                     )
                     set_props(ac_ptr, ctypes.byref(props))
-                    hr = init_fn(ac_ptr, AUDCLNT_SHAREMODE_SHARED, stream_flags, 2_000_000, 0, mix_p.value, None)
+                    hr = init_fn(ac_ptr, AUDCLNT_SHAREMODE_SHARED, stream_flags, buf_hns, 0, mix_p.value, None)
 
                 if hr != 0:
                     self._set_error(f"WASAPI Initialize failed (0x{hr & 0xFFFFFFFF:08X})")
@@ -1321,6 +1361,7 @@ class WasapiAudioEngine:
                 self._snapshot.hw_channels = mix_ch
                 self._snapshot.hw_valid_bits = hw_valid_bits
                 self._snapshot.is_raw_mode = is_raw_mode
+                self._snapshot.is_virtual_device = is_virtual
                 self._snapshot.error_msg = ""
 
             rms_window_target = max(1, int(mix_rate * 0.30))  # 300 ms RMS integration window
@@ -1352,7 +1393,8 @@ class WasapiAudioEngine:
                 if h_event:
                     _kernel32.WaitForSingleObject(h_event, 40)
                 else:
-                    time.sleep(0.005)
+                    # Timer-driven 8ms poll (pairs cleanly with 500ms buffer on NVIDIA Broadcast)
+                    time.sleep(0.008)
                 if self._stop_evt.is_set():
                     break
 
@@ -1410,8 +1452,13 @@ class WasapiAudioEngine:
                                 if self._rec_active and self._rec_writer is not None:
                                     if not self._rec_started_packet:
                                         q_now, u_now = get_precise_qpc_and_utc()
-                                        pkt_qpc_sec = qp / 1e7
-                                        pkt_utc = u_now + (pkt_qpc_sec - q_now)
+                                        if is_virtual or qp == 0:
+                                            # Virtual drivers (NVIDIA Broadcast) have jittery QPC;
+                                            # anchor cleanly to wallclock minus current packet duration.
+                                            pkt_utc = u_now - (nf / float(mix_rate))
+                                        else:
+                                            pkt_qpc_sec = qp / 1e7
+                                            pkt_utc = u_now + (pkt_qpc_sec - q_now)
                                         self._rec_first_qpc_100ns = qp
                                         self._rec_last_qpc_100ns = qp
                                         self._rec_first_utc_sec = pkt_utc
@@ -1420,17 +1467,25 @@ class WasapiAudioEngine:
                                         self._rec_expected_dev_pos = dp + nf
                                         self._rec_started_packet = True
                                     else:
-                                        # Guard against USB/OS buffer overrun gaps while keeping sync locked
-                                        if is_discont:
-                                            self._rec_glitches += 1
-                                            if (
-                                                self._rec_expected_dev_pos is not None
-                                                and dp > self._rec_expected_dev_pos
-                                            ):
-                                                gap = dp - self._rec_expected_dev_pos
-                                                if 1 <= gap <= mix_rate * 2:
-                                                    self._rec_writer.write_silence(gap)
-                                                    self._rec_dropped_filled += gap
+                                        if not is_virtual:
+                                            # Physical hardware ADC discontinuity guard (smooth 2ms ramp-in
+                                            # after any real USB buffer drop to avoid sharp click cliffs)
+                                            if is_discont:
+                                                self._rec_glitches += 1
+                                                if (
+                                                    self._rec_expected_dev_pos is not None
+                                                    and dp > self._rec_expected_dev_pos
+                                                ):
+                                                    gap = dp - self._rec_expected_dev_pos
+                                                    if 1 <= gap <= mix_rate * 2:
+                                                        self._rec_writer.write_silence(gap)
+                                                        self._rec_dropped_filled += gap
+                                                        # Smooth 2ms cosine fade-in on resuming packet
+                                                        ramp_n = min(nf, max(16, int(mix_rate * 0.002)))
+                                                        if HAS_NUMPY and isinstance(mono_f32, np.ndarray) and ramp_n > 1:
+                                                            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, ramp_n, dtype=np.float32)))
+                                                            mono_f32 = mono_f32.copy()
+                                                            mono_f32[:ramp_n] *= ramp
                                         self._rec_frames_before_last = self._rec_writer.total_frames
                                         self._rec_last_qpc_100ns = qp
                                         self._rec_expected_dev_pos = dp + nf

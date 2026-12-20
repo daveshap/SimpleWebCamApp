@@ -85,6 +85,10 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform ==
 # Exact 16:9 (864 = 16*54, 486 = 9*54) & 32-pixel aligned width for SIMD/GDI
 PREVIEW_W = 864
 PREVIEW_H = 486
+# Downsampled recording viewfinder (exact 16:9, exact integer divisor of 4K/1440p/1080p/720p,
+# 64-byte SIMD aligned -> ~45% less CPU swscale + pipe transfer while recording 4K!)
+REC_PREVIEW_W = 640
+REC_PREVIEW_H = 360
 BYTES_PER_PIXEL = 4  # 32-bit BGR0 matches Windows DWM desktop surfaces 1:1
 FRAME_BYTES = PREVIEW_W * PREVIEW_H * BYTES_PER_PIXEL
 
@@ -212,11 +216,14 @@ class Win32GdiVideoRenderer:
     COLORONCOLOR = 3
 
     def __init__(self, width: int, height: int) -> None:
+        self.max_width = width
+        self.max_height = height
         self.width = width
         self.height = height
-        self.frame_bytes = width * height * 4
+        self.max_frame_bytes = width * height * 4
+        self.frame_bytes = self.max_frame_bytes
 
-        FrameBufType = ctypes.c_uint8 * self.frame_bytes
+        FrameBufType = ctypes.c_uint8 * self.max_frame_bytes
         self._bufs = [FrameBufType(), FrameBufType(), FrameBufType()]
         self._mvs = [memoryview(b).cast("B") for b in self._bufs]
         self._ptrs = [ctypes.addressof(b) for b in self._bufs]
@@ -283,12 +290,22 @@ class Win32GdiVideoRenderer:
     def is_win32_active(self) -> bool:
         return self._use_win32
 
-    def start_session(self, hwnd: int) -> None:
+    def start_session(self, hwnd: int, width: int | None = None, height: int | None = None) -> None:
+        w = self.max_width if width is None else min(self.max_width, int(width))
+        h = self.max_height if height is None else min(self.max_height, int(height))
+        fbytes = w * h * 4
         with self._swap_lock:
             self._has_new_frame = False
             self._has_valid_front = False
             self._frame_event.clear()
         with self._gdi_lock:
+            self.width = w
+            self.height = h
+            self.frame_bytes = fbytes
+            if self._use_win32:
+                self._bmi.bmiHeader.biWidth = w
+                self._bmi.bmiHeader.biHeight = -h
+                self._bmi.bmiHeader.biSizeImage = fbytes
             self._hwnd = hwnd
             self._active = True
             self.measured_fps = 0.0
@@ -310,7 +327,7 @@ class Win32GdiVideoRenderer:
         self._frame_event.set()
 
     def get_write_memoryview(self) -> memoryview:
-        return self._mvs[self._write_idx]
+        return self._mvs[self._write_idx][:self.frame_bytes]
 
     def publish_written_frame(self) -> None:
         """Atomically swap write buffer into ready slot and wake presenter."""
@@ -319,7 +336,7 @@ class Win32GdiVideoRenderer:
             self._has_new_frame = True
             self._frame_event.set()
 
-    def get_latest_bytes_fallback(self) -> bytes | None:
+    def get_latest_bytes_fallback(self) -> tuple[bytes, int, int] | None:
         """Non-Win32 fallback frame accessor."""
         with self._swap_lock:
             if not self._has_new_frame:
@@ -328,7 +345,7 @@ class Win32GdiVideoRenderer:
             self._has_new_frame = False
             self._has_valid_front = True
             idx = self._front_idx
-        return bytes(self._bufs[idx])
+        return bytes(self._mvs[idx][:self.frame_bytes]), self.width, self.height
 
     def repaint_on_expose(self) -> None:
         """Immediately redraw last presented frame if Windows sends WM_PAINT."""
@@ -842,7 +859,8 @@ def build_video_encoder_flags(
             "-maxrate", maxr,
             "-bufsize", buf,
             "-profile:v", "high",
-            "-bf", "2",
+            "-bf", "0",
+            "-delay", "0",
             "-g", str(gop),
             "-pix_fmt", nvenc_pix_fmt,
             *rec709_flags,
@@ -857,6 +875,7 @@ def build_video_encoder_flags(
             "-maxrate", maxr,
             "-bufsize", buf,
             "-profile:v", "high",
+            "-bf", "0",
             "-g", str(gop),
             "-pix_fmt", nvenc_pix_fmt,
             *rec709_flags,
@@ -871,6 +890,8 @@ def build_video_encoder_flags(
             "-b:v", bv,
             "-maxrate", maxr,
             "-bufsize", buf,
+            "-bf", "0",
+            "-delay", "0",
             "-g", str(gop),
             "-pix_fmt", nvenc_pix_fmt,
             *rec709_flags,
@@ -950,7 +971,7 @@ def build_recording_video_filter(cam_mode: CameraMode, want_preview: bool) -> tu
         frag = (
             f"[0:v]split=2[v_raw][v_prev];"
             f"[v_raw]{rec_chain}[v_rec];"
-            f"[v_prev]scale={PREVIEW_W}:{PREVIEW_H}:flags=fast_bilinear,format=bgr0[v_out]"
+            f"[v_prev]scale={REC_PREVIEW_W}:{REC_PREVIEW_H}:flags=fast_bilinear,format=bgr0[v_out]"
         )
         return frag, "[v_rec]"
     return f"[0:v]{rec_chain}[v_rec]", "[v_rec]"
@@ -1035,6 +1056,10 @@ def build_dshow_attempt_chain(
         args: list[str] = []
         if low_latency_preview_only:
             args += ["-fflags", "nobuffer", "-analyzeduration", "150000", "-probesize", probe_sz]
+        elif wallclock_video_only:
+            # Video-only recording (WASAPI handles audio): zero demuxer pre-buffering
+            # so live recording viewfinder stays as snappy as standalone preview!
+            args += ["-fflags", "nobuffer", "-analyzeduration", "100000", "-probesize", probe_sz]
         else:
             args += ["-analyzeduration", "250000", "-probesize", probe_sz]
 
@@ -1657,11 +1682,11 @@ class Simple4KRecorderApp:
         self.overlay_label.place(relx=0.5, rely=0.5, anchor="center")
         self.video_surface.configure(bg="#000000")
 
-    def _prepare_surface_for_live_video(self) -> None:
+    def _prepare_surface_for_live_video(self, width: int = PREVIEW_W, height: int = PREVIEW_H) -> None:
         self.overlay_label.place_forget()
         self.video_surface.update_idletasks()
         if self.gdi_renderer.is_win32_active:
-            self.gdi_renderer.start_session(self.video_surface.winfo_id())
+            self.gdi_renderer.start_session(self.video_surface.winfo_id(), width=width, height=height)
 
     def _initialize_backends(self) -> None:
         if not self.ffmpeg_bin:
@@ -2080,9 +2105,15 @@ class Simple4KRecorderApp:
             return
 
         # Telemetry line (always updated even while minimized/offscreen)
-        raw_tag = "WASAPI RAW" if snap.is_raw_mode else "WASAPI"
+        if snap.is_virtual_device:
+            raw_tag = "WASAPI Anti-Click (500ms)"
+        elif snap.is_raw_mode:
+            raw_tag = "WASAPI RAW"
+        else:
+            raw_tag = "WASAPI"
         sr_khz = f"{snap.sample_rate / 1000.0:.1f}".rstrip("0").rstrip(".")
         ch_tag = "Native Mono" if snap.hw_channels == 1 else f"{snap.hw_channels}ch→Mono"
+        bits_tag = f"{snap.hw_valid_bits}-bit" if snap.is_virtual_device else f"{snap.hw_valid_bits}-bit ADC"
         gain_pct = int(round(snap.gain_scalar * 100.0))
         pk_str = f"{snap.peak_dbfs:5.1f}" if snap.peak_dbfs > -99.0 else " -inf"
         rms_str = f"{snap.rms_dbfs:5.1f}" if snap.rms_dbfs > -99.0 else " -inf"
@@ -2090,7 +2121,7 @@ class Simple4KRecorderApp:
         glitch_str = f"  |  ⚠ {snap.glitch_count} dropout(s)" if snap.glitch_count > 0 else ""
 
         self.audio_info_var.set(
-            f"{rec_tag}{raw_tag} · {sr_khz} kHz · {snap.hw_valid_bits}-bit ADC · {ch_tag} · "
+            f"{rec_tag}{raw_tag} · {sr_khz} kHz · {bits_tag} · {ch_tag} · "
             f"Gain {gain_pct}% ({snap.gain_db:+.1f} dB)  |  Peak: {pk_str} dBFS  |  RMS: {rms_str} dBFS{glitch_str}"
         )
 
@@ -2595,6 +2626,9 @@ class Simple4KRecorderApp:
                 cmd += ["-c:a", ds_codec, "-ac", "1"]
                 if ds_codec == "flac":
                     cmd += ["-compression_level", "5"]
+            else:
+                # Video-only MKV needs zero mux interleave holdback so preview pipe stays instant
+                cmd += ["-max_interleave_delta", "0", "-muxdelay", "0", "-muxpreload", "0"]
 
             cmd.append(str(self.active_mkv_path))
 
@@ -2642,7 +2676,8 @@ class Simple4KRecorderApp:
             self.preview_btn.configure(text="Stop Preview")
 
         if expect_pipe:
-            self._prepare_surface_for_live_video()
+            pw, ph = (REC_PREVIEW_W, REC_PREVIEW_H) if target_mode == "recording" else (PREVIEW_W, PREVIEW_H)
+            self._prepare_surface_for_live_video(width=pw, height=ph)
 
         if self.pending_attempt_idx == 0:
             self.status_var.set(f"Opening DirectShow (Zero-Lag GDI): {desc}...")
@@ -2672,9 +2707,10 @@ class Simple4KRecorderApp:
             return
 
         if expect_pipe and self.ff_proc.stdout is not None:
+            pw, ph = (REC_PREVIEW_W, REC_PREVIEW_H) if target_mode == "recording" else (PREVIEW_W, PREVIEW_H)
             threading.Thread(
                 target=self._stdout_frame_reader,
-                args=(self.ff_proc,),
+                args=(self.ff_proc, pw * ph * BYTES_PER_PIXEL),
                 daemon=True,
             ).start()
 
@@ -2684,22 +2720,21 @@ class Simple4KRecorderApp:
             daemon=True,
         ).start()
 
-    def _stdout_frame_reader(self, proc: subprocess.Popen) -> None:
+    def _stdout_frame_reader(self, proc: subprocess.Popen, frame_len: int = FRAME_BYTES) -> None:
         """
         Zero-copy C `FileIO.readinto` loop directly into pre-allocated ctypes
-        triple buffers (~1.6ms pipe latency, 0 Python heap allocations).
+        triple buffers (~1.0-1.6ms pipe latency, 0 Python heap allocations).
         """
         stream = proc.stdout
         if stream is None:
             return
-        frame_len = FRAME_BYTES
         renderer = self.gdi_renderer
         try:
             while proc.poll() is None:
                 mv = renderer.get_write_memoryview()
                 got = 0
                 while got < frame_len:
-                    n = stream.readinto(mv[got:])
+                    n = stream.readinto(mv[got:frame_len])
                     if not n:
                         return
                     got += n
@@ -2711,10 +2746,11 @@ class Simple4KRecorderApp:
         """Used only on non-Win32 platforms where Win32 GDI is unavailable."""
         t0 = time.perf_counter()
         if self.mode in ("preview", "recording"):
-            raw = self.gdi_renderer.get_latest_bytes_fallback()
-            if raw is not None and HAS_PIL:
+            frame_pkg = self.gdi_renderer.get_latest_bytes_fallback()
+            if frame_pkg is not None and HAS_PIL:
+                raw, fw, fh = frame_pkg
                 try:
-                    img = Image.frombuffer("RGBA", (PREVIEW_W, PREVIEW_H), raw, "raw", "BGRA", 0, 1)
+                    img = Image.frombuffer("RGBA", (fw, fh), raw, "raw", "BGRA", 0, 1)
                     photo = ImageTk.PhotoImage(image=img)
                     self.current_photo = photo
                     self.overlay_label.configure(image=photo, text="")
@@ -3015,9 +3051,11 @@ class Simple4KRecorderApp:
                 )
 
                 # Crystal clock-drift protection: adjust video timescale ONLY (audio stays 100% bit-exact!)
+                # Skipped for virtual audio drivers (NVIDIA Broadcast) whose QPC jitters on GPU blocks.
                 mux_cmd = [self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
                 if (
-                    vid_dur >= 10.0
+                    not take.is_virtual_device
+                    and vid_dur >= 10.0
                     and abs(take.drift_ms) >= 10.0
                     and 0.995 <= take.clock_ratio <= 1.005
                 ):
@@ -3132,7 +3170,12 @@ class Simple4KRecorderApp:
         audio_summary = ""
         if take is not None:
             sr_khz = f"{take.sample_rate / 1000.0:.1f}".rstrip("0").rstrip(".")
-            raw_lbl = "WASAPI RAW" if take.is_raw_mode else "WASAPI"
+            if take.is_virtual_device:
+                raw_lbl = "WASAPI Anti-Click"
+            elif take.is_raw_mode:
+                raw_lbl = "WASAPI RAW"
+            else:
+                raw_lbl = "WASAPI"
             bits_lbl = "32-bit Float" if take.is_float else f"{take.bit_depth}-bit"
             pk_lbl = f"{take.peak_dbfs:.1f} dBFS" if take.peak_dbfs > -99.0 else "-inf dBFS"
             audio_summary = f" | {raw_lbl} {sr_khz}kHz {bits_lbl} Mono | Peak {pk_lbl}"
