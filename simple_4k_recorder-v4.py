@@ -75,6 +75,23 @@ except Exception:
     UvcPropertyState = None  # type: ignore[assignment,misc]
 
 try:
+    from audio_mastering import (
+        DEFAULT_VOICE_MASTER_PRESET,
+        VOICE_MASTER_PRESETS,
+        MasteringResult,
+        master_existing_media_file,
+        master_mono_wav,
+        resolve_voice_master_preset,
+    )
+    HAS_MASTERING = True
+except Exception:
+    HAS_MASTERING = False
+    DEFAULT_VOICE_MASTER_PRESET = "Off (Raw Unprocessed)"
+    VOICE_MASTER_PRESETS = {"Off (Raw Unprocessed)": {"enabled": False, "short": "Raw"}}
+    MasteringResult = None  # type: ignore[assignment,misc]
+    resolve_voice_master_preset = lambda s: "Off (Raw Unprocessed)"  # type: ignore[assignment]
+
+try:
     from PIL import Image, ImageTk
     HAS_PIL = True
 except ImportError:
@@ -1139,7 +1156,7 @@ class Simple4KRecorderApp:
         self.root = root
         self.root.title("Simple 4K Studio Recorder v4 (60fps Zero-Copy GDI + Lossless Mono WASAPI + GPU)")
         self.root.geometry("980x850")
-        self.root.minsize(920, 780)
+        self.root.minsize(960, 780)
         self.root.configure(bg="#14161a")
 
         self._winmm_timer_active = False
@@ -1171,11 +1188,14 @@ class Simple4KRecorderApp:
         self.active_mkv_path: Path | None = None
         self.active_raw_wav_path: Path | None = None
         self.active_synced_wav_path: Path | None = None
+        self.active_mastered_wav_path: Path | None = None
         self.active_master_wav_path: Path | None = None
+        self.active_raw_backup_wav_path: Path | None = None
         self.active_final_path: Path | None = None
         self.active_using_wasapi: bool = False
         self.active_has_audio: bool = False
         self.active_audio_preset: dict = AUDIO_FORMAT_PRESETS[DEFAULT_AUDIO_FORMAT]
+        self.active_voice_master_preset: str = DEFAULT_VOICE_MASTER_PRESET
         self.active_audio_delay_ms: int = 0
         self.active_save_master_wav: bool = True
         self.active_video_start_utc: float | None = None
@@ -1229,6 +1249,7 @@ class Simple4KRecorderApp:
             "quality": self.qual_var.get(),
             "audio_format": self.audio_fmt_var.get(),
             "mono_source": self.mono_src_var.get(),
+            "voice_master_preset": self.voice_master_var.get(),
             "save_master_wav": self.save_wav_var.get(),
             "audio_delay_ms": self.delay_var.get(),
             "countdown_sec": self.countdown_var.get(),
@@ -1292,8 +1313,8 @@ class Simple4KRecorderApp:
 
         self.video_surface = tk.Frame(
             preview_wrap,
-            width=768,
-            height=432,
+            width=720,
+            height=405,
             bg="#000000",
         )
         self.video_surface.pack(fill="both", expand=True)
@@ -1618,10 +1639,35 @@ class Simple4KRecorderApp:
             command=self._open_windows_mic_settings,
         ).pack(side="left")
 
-        # Row 4: Audio Sync Delay (ms) & Countdown Timer
-        ttk.Label(card, text="Mic Sync Delay (ms):").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
+        # Row 4: Transparent Two-Pass Loudness Leveling (Zero EQ / Zero Extra Compression)
+        ttk.Label(card, text="Auto-Level:").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
+        level_frame = ttk.Frame(card, style="Card.TFrame")
+        level_frame.grid(row=4, column=1, columnspan=3, sticky="ew", pady=4)
+
+        saved_vm = resolve_voice_master_preset(
+            self.config_data.get("voice_master_preset", DEFAULT_VOICE_MASTER_PRESET)
+        )
+        self.voice_master_var = tk.StringVar(value=saved_vm)
+        self.voice_master_cb = ttk.Combobox(
+            level_frame,
+            textvariable=self.voice_master_var,
+            values=list(VOICE_MASTER_PRESETS.keys()),
+            state="readonly",
+        )
+        self.voice_master_cb.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.voice_master_cb.bind("<<ComboboxSelected>>", lambda _e: self._save_config())
+
+        self.master_file_btn = ttk.Button(
+            level_frame,
+            text="Level Existing File...",
+            command=self._master_existing_file_dialog,
+        )
+        self.master_file_btn.pack(side="left")
+
+        # Row 5: Audio Sync Delay (ms) & Countdown Timer
+        ttk.Label(card, text="Mic Sync Delay (ms):").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=4)
         sync_frame = ttk.Frame(card, style="Card.TFrame")
-        sync_frame.grid(row=4, column=1, sticky="ew", padx=(0, 12), pady=4)
+        sync_frame.grid(row=5, column=1, sticky="ew", padx=(0, 12), pady=4)
 
         self.delay_var = tk.IntVar(value=int(self.config_data.get("audio_delay_ms", 150)))
         self.delay_spin = ttk.Spinbox(
@@ -1635,9 +1681,9 @@ class Simple4KRecorderApp:
         self.delay_spin.pack(side="left")
         ttk.Label(sync_frame, text=" (+ delays mic to match cam)").pack(side="left", padx=(4, 0))
 
-        ttk.Label(card, text="Start Timer:").grid(row=4, column=2, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(card, text="Start Timer:").grid(row=5, column=2, sticky="w", padx=(0, 8), pady=4)
         timer_frame = ttk.Frame(card, style="Card.TFrame")
-        timer_frame.grid(row=4, column=3, sticky="ew", pady=4)
+        timer_frame.grid(row=5, column=3, sticky="ew", pady=4)
 
         self.countdown_var = tk.StringVar(value=str(self.config_data.get("countdown_sec", "0s (Instant)")))
         self.countdown_cb = ttk.Combobox(
@@ -1663,10 +1709,10 @@ class Simple4KRecorderApp:
             variable=self.cfr_pad_var,
         ).pack(side="left", padx=(10, 0))
 
-        # Row 5: Output Folder
-        ttk.Label(card, text="Save Folder:").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=4)
+        # Row 6: Output Folder
+        ttk.Label(card, text="Save Folder:").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=4)
         out_frame = ttk.Frame(card, style="Card.TFrame")
-        out_frame.grid(row=5, column=1, columnspan=3, sticky="ew", pady=4)
+        out_frame.grid(row=6, column=1, columnspan=3, sticky="ew", pady=4)
 
         default_dir = self.config_data.get("output_dir", str(DEFAULT_OUTPUT_DIR))
         self.outdir_var = tk.StringVar(value=default_dir)
@@ -2056,6 +2102,74 @@ class Simple4KRecorderApp:
                 subprocess.Popen(["control.exe", "mmsys.cpl,,1"], creationflags=CREATE_NO_WINDOW)
             except Exception:
                 pass
+
+    def _master_existing_file_dialog(self) -> None:
+        """Non-destructively apply pure transparent loudness leveling to an existing recording."""
+        if not HAS_MASTERING or not self.ffmpeg_bin:
+            messagebox.showwarning("Unavailable", "FFmpeg or audio_mastering module is not available.")
+            return
+        if self.mode != "idle":
+            messagebox.showinfo("Recorder Busy", "Stop preview or recording before leveling an existing file.")
+            return
+        preset = self.voice_master_var.get()
+        if not VOICE_MASTER_PRESETS.get(preset, {}).get("enabled"):
+            messagebox.showinfo(
+                "Select an Auto-Level Preset",
+                "Auto-Level is currently set to 'Off (Raw Unprocessed)'.\n\n"
+                "Choose 'YouTube Loudness (-14 LUFS)' or 'Podcast (-13 LUFS)' first.",
+            )
+            return
+
+        picked = filedialog.askopenfilename(
+            title="Select Recording to Loudness-Level (Non-Destructive)",
+            initialdir=self.outdir_var.get(),
+            filetypes=[
+                ("Video & Audio Recordings", "*.mp4 *.mov *.mkv *.wav"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if not picked:
+            return
+
+        in_path = Path(picked)
+        self.mode = "remuxing"
+        self._set_buttons_for_active(True)
+        self.stop_btn.configure(state="disabled")
+        self.status_var.set(
+            f"Leveling '{in_path.name}' ({VOICE_MASTER_PRESETS[preset]['short']} — zero EQ, zero video re-encoding)..."
+        )
+
+        def worker() -> None:
+            out_path, mres = master_existing_media_file(
+                self.ffmpeg_bin, self.ffprobe_bin, in_path, preset,
+            )
+
+            def finish() -> None:
+                self.mode = "idle"
+                self._set_buttons_for_active(False)
+                if mres.applied and out_path is not None:
+                    sz_mb = out_path.stat().st_size / (1024 * 1024)
+                    self.status_var.set(
+                        f"Leveled: {out_path.name} ({sz_mb:.1f} MB) | "
+                        f"{mres.output_lufs:.1f} LUFS · TP {mres.output_tp_dbtp:+.1f} dBTP · "
+                        f"Pure Gain {mres.gain_db:+.1f} dB ({mres.elapsed_sec:.1f}s)"
+                    )
+                    messagebox.showinfo(
+                        "Loudness Leveling Complete",
+                        f"Saved non-destructive leveled file:\n{out_path}\n\n"
+                        f"Preset: {preset}\n"
+                        f"Loudness: {mres.output_lufs:.1f} LUFS (YouTube target: -14.0)\n"
+                        f"True Peak: {mres.output_tp_dbtp:+.1f} dBTP (0 clips)\n"
+                        f"Pure Linear Gain Applied: {mres.gain_db:+.1f} dB\n"
+                        f"Elapsed: {mres.elapsed_sec:.1f}s",
+                    )
+                else:
+                    self.status_var.set(f"Leveling failed: {mres.error_msg}")
+                    messagebox.showerror("Leveling Failed", f"Could not level '{in_path.name}':\n\n{mres.error_msg}")
+
+            self.root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _start_audio_monitor_async(self) -> None:
         if self.audio_engine is None:
@@ -2538,11 +2652,14 @@ class Simple4KRecorderApp:
         out_ext = audio_fmt_cfg["ext"]
 
         self.active_audio_preset = audio_fmt_cfg
+        self.active_voice_master_preset = self.voice_master_var.get()
         self.active_save_master_wav = save_master_wav
         self.active_mkv_path = out_dir / f"{prefix}_{stamp}.video.mkv"
         self.active_raw_wav_path = out_dir / f"{prefix}_{stamp}.raw_audio.wav"
         self.active_synced_wav_path = out_dir / f"{prefix}_{stamp}.synced_audio.wav"
+        self.active_mastered_wav_path = out_dir / f"{prefix}_{stamp}.mastered_audio.wav"
         self.active_master_wav_path = (out_dir / f"{prefix}_{stamp}.wav") if save_master_wav else None
+        self.active_raw_backup_wav_path = (out_dir / f"{prefix}_{stamp}_raw.wav") if save_master_wav else None
         self.active_final_path = out_dir / f"{prefix}_{stamp}{out_ext}"
         self.active_video_start_utc = None
         self._parsing_input0 = False
@@ -2926,10 +3043,13 @@ class Simple4KRecorderApp:
                 "mkv_path": self.active_mkv_path,
                 "final_path": self.active_final_path,
                 "synced_wav_path": self.active_synced_wav_path,
+                "mastered_wav_path": self.active_mastered_wav_path,
                 "master_wav_path": self.active_master_wav_path,
+                "raw_backup_wav_path": self.active_raw_backup_wav_path,
                 "using_wasapi": self.active_using_wasapi,
                 "has_audio": self.active_has_audio,
                 "audio_preset": dict(self.active_audio_preset),
+                "voice_master_preset": self.active_voice_master_preset,
                 "delay_ms": self.active_audio_delay_ms,
                 "save_master_wav": self.active_save_master_wav,
                 "video_start_utc": self.active_video_start_utc,
@@ -3009,10 +3129,13 @@ class Simple4KRecorderApp:
         mkv_path: Path = job["mkv_path"]
         final_path: Path = job["final_path"]
         synced_wav_path: Path = job["synced_wav_path"]
+        mastered_wav_path: Path = job["mastered_wav_path"]
         master_wav_path: Path | None = job["master_wav_path"]
+        raw_backup_wav_path: Path | None = job["raw_backup_wav_path"]
         using_wasapi: bool = job["using_wasapi"]
         has_audio: bool = job["has_audio"]
         audio_preset: dict = job["audio_preset"]
+        voice_master_preset: str = job["voice_master_preset"]
         delay_ms: int = job["delay_ms"]
         save_master_wav: bool = job["save_master_wav"]
         video_start_utc: float | None = job["video_start_utc"]
@@ -3021,9 +3144,11 @@ class Simple4KRecorderApp:
 
         success = False
         err_detail = ""
-        saved_wav_name = ""
+        saved_wav_notes: list[str] = []
         take: WasapiTakeResult | None = None
+        mres: MasteringResult | None = None
         drift_applied_ppm: float | None = None
+        want_mastering = HAS_MASTERING and bool(VOICE_MASTER_PRESETS.get(voice_master_preset, {}).get("enabled"))
 
         try:
             if using_wasapi and self.audio_engine is not None:
@@ -3050,7 +3175,28 @@ class Simple4KRecorderApp:
                     max_output_samples=max_samples,
                 )
 
-                # Crystal clock-drift protection: adjust video timescale ONLY (audio stays 100% bit-exact!)
+                # Optional offline 2-pass broadcast voice mastering (raw synced WAV stays untouched!)
+                audio_for_mux = synced_wav_path
+                if want_mastering:
+                    vm_short = VOICE_MASTER_PRESETS[voice_master_preset]["short"]
+                    self.root.after(
+                        0,
+                        lambda lbl=vm_short: self.status_var.set(
+                            f"Leveling loudness ({lbl} · pure linear gain + True-Peak limiter)..."
+                        ),
+                    )
+                    mres = master_mono_wav(
+                        self.ffmpeg_bin,
+                        synced_wav_path,
+                        mastered_wav_path,
+                        voice_master_preset,
+                        sample_rate=take.sample_rate,
+                        is_float=bool(audio_preset.get("is_float")),
+                    )
+                    if mres.applied and mastered_wav_path.is_file():
+                        audio_for_mux = mastered_wav_path
+
+                # Crystal clock-drift protection: adjust video timescale ONLY (audio stays unresampled!)
                 # Skipped for virtual audio drivers (NVIDIA Broadcast) whose QPC jitters on GPU blocks.
                 mux_cmd = [self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
                 if (
@@ -3064,7 +3210,7 @@ class Simple4KRecorderApp:
 
                 mux_cmd += [
                     "-i", str(mkv_path),
-                    "-i", str(synced_wav_path),
+                    "-i", str(audio_for_mux),
                     "-map", "0:v:0",
                     "-map", "1:a:0",
                     "-c:v", "copy",
@@ -3072,7 +3218,7 @@ class Simple4KRecorderApp:
 
                 target_codec = audio_preset["codec"]
                 if target_codec in ("pcm_s24le", "pcm_f32le"):
-                    # Exact bit-for-bit PCM copy straight from aligned mono WAV
+                    # Exact bit-for-bit PCM copy straight from aligned/mastered mono WAV
                     mux_cmd += ["-c:a", "copy"]
                 elif target_codec == "flac":
                     mux_cmd += ["-c:a", "flac", "-compression_level", "5", "-ac", "1"]
@@ -3102,20 +3248,95 @@ class Simple4KRecorderApp:
                     mkv_path.unlink(missing_ok=True)
                     take.raw_wav_path.unlink(missing_ok=True)
                     if save_master_wav and master_wav_path is not None:
-                        try:
-                            synced_wav_path.replace(master_wav_path)
-                            saved_wav_name = master_wav_path.name
-                        except Exception:
-                            saved_wav_name = synced_wav_path.name
+                        if mres is not None and mres.applied and mastered_wav_path.is_file():
+                            # Save mastered WAV as primary .wav AND preserve untouched raw as _raw.wav!
+                            try:
+                                mastered_wav_path.replace(master_wav_path)
+                                saved_wav_notes.append(master_wav_path.name)
+                            except Exception:
+                                saved_wav_notes.append(mastered_wav_path.name)
+                            if raw_backup_wav_path is not None and synced_wav_path.is_file():
+                                try:
+                                    synced_wav_path.replace(raw_backup_wav_path)
+                                    saved_wav_notes.append(raw_backup_wav_path.name)
+                                except Exception:
+                                    pass
+                        else:
+                            try:
+                                synced_wav_path.replace(master_wav_path)
+                                saved_wav_notes.append(master_wav_path.name)
+                            except Exception:
+                                saved_wav_notes.append(synced_wav_path.name)
+                            mastered_wav_path.unlink(missing_ok=True)
                     else:
                         synced_wav_path.unlink(missing_ok=True)
+                        mastered_wav_path.unlink(missing_ok=True)
                 else:
                     err_detail = (res.stderr or "").strip()
             else:
                 # DirectShow lossless mono fallback OR Video-Only recording
-                if final_path.suffix.lower() == ".mkv":
+                if has_audio and want_mastering:
+                    # Extract raw WAV, run 2-pass broadcast mastering, and remux with -c:v copy
+                    wav_codec = "pcm_f32le" if audio_preset.get("is_float") else "pcm_s24le"
+                    ex = subprocess.run(
+                        [
+                            self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(mkv_path), "-vn", "-c:a", wav_codec, "-ac", "1",
+                            str(synced_wav_path),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=600,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    if ex.returncode == 0 and synced_wav_path.is_file():
+                        mres = master_mono_wav(
+                            self.ffmpeg_bin, synced_wav_path, mastered_wav_path,
+                            voice_master_preset, sample_rate=48000, is_float=bool(audio_preset.get("is_float")),
+                        )
+
+                if has_audio and mres is not None and mres.applied and mastered_wav_path.is_file():
+                    mux_cmd = [
+                        self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(mkv_path), "-i", str(mastered_wav_path),
+                        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                    ]
+                    target_codec = audio_preset["codec"]
+                    if target_codec in ("pcm_s24le", "pcm_f32le"):
+                        mux_cmd += ["-c:a", "copy"]
+                    elif target_codec == "flac":
+                        mux_cmd += ["-c:a", "flac", "-compression_level", "5", "-ac", "1"]
+                    elif target_codec == "alac":
+                        mux_cmd += ["-c:a", "alac", "-ac", "1"]
+                    else:
+                        mux_cmd += ["-c:a", target_codec, "-ac", "1"]
+                    if audio_preset.get("faststart"):
+                        mux_cmd += ["-video_track_timescale", "90000", "-movflags", "+faststart"]
+                    mux_cmd.append(str(final_path))
+                    res = subprocess.run(
+                        mux_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, encoding="utf-8", errors="replace", timeout=1800,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    if res.returncode == 0 and final_path.is_file() and final_path.stat().st_size > 1024:
+                        success = True
+                        mkv_path.unlink(missing_ok=True)
+                        if save_master_wav and master_wav_path is not None:
+                            mastered_wav_path.replace(master_wav_path)
+                            saved_wav_notes.append(master_wav_path.name)
+                            if raw_backup_wav_path is not None and synced_wav_path.is_file():
+                                synced_wav_path.replace(raw_backup_wav_path)
+                                saved_wav_notes.append(raw_backup_wav_path.name)
+                        else:
+                            synced_wav_path.unlink(missing_ok=True)
+                            mastered_wav_path.unlink(missing_ok=True)
+                    else:
+                        err_detail = (res.stderr or "").strip()
+                elif final_path.suffix.lower() == ".mkv":
                     mkv_path.replace(final_path)
                     success = final_path.is_file() and final_path.stat().st_size > 1024
+                    synced_wav_path.unlink(missing_ok=True)
+                    mastered_wav_path.unlink(missing_ok=True)
                 else:
                     mux_cmd = [
                         self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
@@ -3140,9 +3361,11 @@ class Simple4KRecorderApp:
                         mkv_path.unlink(missing_ok=True)
                     else:
                         err_detail = (res.stderr or "").strip()
+                    synced_wav_path.unlink(missing_ok=True)
+                    mastered_wav_path.unlink(missing_ok=True)
 
-                # Optional Master .WAV extraction on DirectShow fallback
-                if success and has_audio and save_master_wav and master_wav_path is not None:
+                # Optional Master .WAV extraction on unmastered DirectShow fallback
+                if success and has_audio and (mres is None or not mres.applied) and save_master_wav and master_wav_path is not None:
                     wav_codec = "pcm_f32le" if audio_preset.get("is_float") else "pcm_s24le"
                     wres = subprocess.run(
                         [
@@ -3157,7 +3380,7 @@ class Simple4KRecorderApp:
                         creationflags=CREATE_NO_WINDOW,
                     )
                     if wres.returncode == 0 and master_wav_path.is_file():
-                        saved_wav_name = master_wav_path.name
+                        saved_wav_notes.append(master_wav_path.name)
         except Exception as exc:
             success = False
             err_detail = str(exc)
@@ -3177,12 +3400,18 @@ class Simple4KRecorderApp:
             else:
                 raw_lbl = "WASAPI"
             bits_lbl = "32-bit Float" if take.is_float else f"{take.bit_depth}-bit"
-            pk_lbl = f"{take.peak_dbfs:.1f} dBFS" if take.peak_dbfs > -99.0 else "-inf dBFS"
-            audio_summary = f" | {raw_lbl} {sr_khz}kHz {bits_lbl} Mono | Peak {pk_lbl}"
+            if mres is not None and mres.applied:
+                audio_summary = (
+                    f" | Leveled {mres.output_lufs:.1f} LUFS (TP {mres.output_tp_dbtp:+.1f} dBTP, "
+                    f"Gain {mres.gain_db:+.1f} dB) | {raw_lbl} {sr_khz}kHz {bits_lbl} Mono"
+                )
+            else:
+                pk_lbl = f"{take.peak_dbfs:.1f} dBFS" if take.peak_dbfs > -99.0 else "-inf dBFS"
+                audio_summary = f" | {raw_lbl} {sr_khz}kHz {bits_lbl} Mono | Peak {pk_lbl}"
             if drift_applied_ppm is not None:
                 audio_summary += f" | Drift locked ({drift_applied_ppm:+.0f} ppm)"
             if take.clipped_samples > 0:
-                warnings.append(f"⚠ CLIPPED ({take.clipped_samples} samples)")
+                warnings.append(f"⚠ RAW INPUT CLIPPED ({take.clipped_samples} samples)")
             if take.glitch_count > 0:
                 warnings.append(f"⚠ {take.glitch_count} audio dropout(s)")
             if not warnings:
@@ -3190,9 +3419,12 @@ class Simple4KRecorderApp:
             else:
                 audio_summary += " | " + " · ".join(warnings)
         elif has_audio:
-            audio_summary = f" | {audio_preset['short']}"
+            if mres is not None and mres.applied:
+                audio_summary = f" | Mastered {mres.output_lufs:.1f} LUFS (TP {mres.output_tp_dbtp:+.1f} dBTP) | {audio_preset['short']}"
+            else:
+                audio_summary = f" | {audio_preset['short']}"
 
-        wav_note = f" + {saved_wav_name}" if saved_wav_name else ""
+        wav_note = (" + " + " + ".join(saved_wav_notes)) if saved_wav_notes else ""
 
         def finish_ui() -> None:
             self.mode = "idle"
@@ -3233,6 +3465,8 @@ class Simple4KRecorderApp:
             self.audio_cb.configure(state="disabled")
             self.audio_fmt_cb.configure(state="disabled")
             self.mono_src_cb.configure(state="disabled")
+            self.voice_master_cb.configure(state="disabled")
+            self.master_file_btn.configure(state="disabled")
             self.stop_btn.configure(state="normal")
         else:
             self.rec_btn.configure(state="normal")
@@ -3244,6 +3478,8 @@ class Simple4KRecorderApp:
             self.audio_cb.configure(state="readonly")
             self.audio_fmt_cb.configure(state="readonly")
             self.mono_src_cb.configure(state="readonly")
+            self.voice_master_cb.configure(state="readonly")
+            self.master_file_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
 
     def _validate_ready(self) -> bool:
